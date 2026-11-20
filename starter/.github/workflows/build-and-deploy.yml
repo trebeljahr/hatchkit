@@ -3,6 +3,9 @@ name: build-and-deploy
 on:
   push:
     branches: [main]
+  # Lets deps-land.yml (hq dependency autopilot) start a deploy after it fast-forwards
+  # main with GITHUB_TOKEN, which starts no push workflows.
+  workflow_dispatch:
 
 concurrency:
   group: main-deploy
