@@ -39,9 +39,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Build a new version, deploy an uploaded one, or verify the live site
+        description: Build a new version, deploy an uploaded one, verify the live site, or build and deploy in one run (release; deps-land uses it)
         type: choice
-        options: [build, deploy, verify]
+        options: [build, deploy, verify, release]
         default: build
       version_id:
         description: Worker version ID to activate (deploy only)
@@ -66,7 +66,7 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'trebeljahr/hatchkit' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'build')
+    if: github.repository == 'trebeljahr/hatchkit' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'build' || inputs.operation == 'release')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -125,7 +125,7 @@ jobs:
     if: >-
       always() && !cancelled() &&
       github.repository == 'trebeljahr/hatchkit' && github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'push' && needs.build.result == 'success') ||
+      (((github.event_name == 'push' || inputs.operation == 'release') && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -139,8 +139,8 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          VERSION_ID: ${{ github.event_name == 'push' && needs.build.outputs.version_id || inputs.version_id }}
-          TARGET_SHA: ${{ github.event_name == 'push' && github.sha || inputs.target_sha }}
+          VERSION_ID: ${{ (github.event_name == 'push' || inputs.operation == 'release') && needs.build.outputs.version_id || inputs.version_id }}
+          TARGET_SHA: ${{ (github.event_name == 'push' || inputs.operation == 'release') && github.sha || inputs.target_sha }}
           WRANGLER_SEND_METRICS: "false"
         run: |
           [[ "$VERSION_ID" =~ ^[0-9a-f-]{36}$ ]] || { echo "::error::version_id is required"; exit 1; }
@@ -148,7 +148,7 @@ jobs:
           npx --yes "$WRANGLER" versions deploy "$VERSION_ID@100%" --yes --message "docs $TARGET_SHA"
       - name: Wait until the site serves this commit
         env:
-          TARGET_SHA: ${{ github.event_name == 'push' && github.sha || inputs.target_sha }}
+          TARGET_SHA: ${{ (github.event_name == 'push' || inputs.operation == 'release') && github.sha || inputs.target_sha }}
         run: node scripts/verify-release.mjs "$TARGET_SHA"
 
   verify:
