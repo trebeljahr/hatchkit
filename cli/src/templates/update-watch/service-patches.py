@@ -1420,7 +1420,9 @@ def patch_store(target, new_ref, force_rollback, log):
         base += ['-f', path]
 
     def up(image):
-        if floating and run(['docker', 'tag', image, old_ref]).returncode:
+        # A tag without a digest starts whatever the local tag points at, and that need not be
+        # the image that ran (a later pull moves the tag). Point it at the exact image first.
+        if (floating or (image == old_image and '@' not in old_ref)) and run(['docker', 'tag', image, old_ref]).returncode:
             return 1
         return run(base + ['up', '-d', '--no-deps', '--force-recreate', service], timeout=300,
                    cwd=str(compose.parent)).returncode

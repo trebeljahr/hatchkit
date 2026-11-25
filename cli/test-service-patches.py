@@ -674,10 +674,10 @@ class StoreCanaries(unittest.TestCase):
 class FakeStore:
     """Enough Docker for patch_store: compose up recreates on what the file (or the moved local tag) names."""
 
-    def __init__(self, folder, compose_text, old_ref, new_fails=False, mounts=True, floating=False):
+    def __init__(self, folder, compose_text, old_ref, new_fails=False, mounts=True, floating=False, moved_tag='sha256:old'):
         self.compose = Path(folder, 'docker-compose.yml')
         self.compose.write_text(compose_text)
-        self.old_ref, self.image, self.tagged = old_ref, 'sha256:old', 'sha256:old'
+        self.old_ref, self.image, self.tagged = old_ref, 'sha256:old', moved_tag
         self.new_fails, self.mounts, self.floating = new_fails, mounts, floating
         self.calls = []
 
@@ -686,7 +686,8 @@ class FakeStore:
         if args[:2] == ['docker', 'tag']:
             self.tagged = args[2]
         elif args[:2] == ['docker', 'compose']:
-            self.image = self.tagged if self.floating else ('sha256:new' if DIGEST in self.compose.read_text() else 'sha256:old')
+            # An unpinned line starts what the local tag points at: 'sha256:newer' models a tag a later pull moved.
+            self.image = self.tagged if self.floating else ('sha256:new' if DIGEST in self.compose.read_text() else self.tagged)
         return NS(returncode=0, stdout='', stderr='')
 
     def inspect(self, name):
@@ -768,6 +769,14 @@ class StoreSwap(unittest.TestCase):
                                               new_ref='mongo:7.0.46@' + DIGEST)
         self.assertEqual(result['to'], 'mongo:7.0.46@' + DIGEST)
         self.assertEqual(canaries.call_args[0][5], '/data/db')
+
+    def test_rollback_to_an_unpinned_tag_starts_the_exact_image_that_ran(self):
+        # Found live: `redis:7.2` pointed at a newer pull than the running container's image.
+        for options in ({'force_rollback': True}, {'new_fails': True}):
+            fake, policy, result, _ = self.swap(moved_tag='sha256:newer', **options)
+            self.assertIsNone(result.rollback_problem)
+            self.assertEqual((fake.image, self.pin(policy)), ('sha256:old', 'sha256:old'))
+            self.assertIn(['docker', 'tag', 'sha256:old', 'redis:7.2'], fake.calls)
 
     def test_a_forced_rollback_after_passing_checks_is_marked_verified(self):
         fake, policy, result, _ = self.swap(force_rollback=True)
