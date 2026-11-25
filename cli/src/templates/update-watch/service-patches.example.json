@@ -1,6 +1,7 @@
 {
   "window": [3, 5],
   "minAgeHours": 24,
+  "runMinutes": 30,
   "targets": [
     {
       "name": "traefik",
@@ -35,6 +36,56 @@
       "project": "<database-uuid>",
       "composeService": "<database-uuid>",
       "clients": []
+    },
+    {
+      "name": "shop-redis",
+      "kind": "redis",
+      "container": "<redis-uuid>",
+      "compose": "/data/coolify/databases/<redis-uuid>/docker-compose.yml",
+      "project": "<redis-uuid>",
+      "composeService": "<redis-uuid>",
+      "clients": ["<app-uuid>-2*"]
+    },
+    {
+      "name": "shop-mongo",
+      "kind": "mongo",
+      "container": "<mongo-uuid>",
+      "compose": "/data/coolify/databases/<mongo-uuid>/docker-compose.yml",
+      "project": "<mongo-uuid>",
+      "composeService": "<mongo-uuid>",
+      "clients": ["<app-uuid>-2*"]
+    },
+    {
+      "name": "errors-valkey",
+      "kind": "valkey",
+      "container": "valkey-<service-uuid>",
+      "compose": "/data/coolify/services/<service-uuid>/docker-compose.yml",
+      "project": "<service-uuid>",
+      "composeService": "valkey",
+      "clients": ["web-<service-uuid>", "worker-<service-uuid>"]
+    },
+    {
+      "name": "coolify-redis",
+      "kind": "redis",
+      "floating": true,
+      "container": "coolify-redis",
+      "compose": "/data/coolify/source/docker-compose.yml",
+      "composeFiles": [
+        "/data/coolify/source/docker-compose.yml",
+        "/data/coolify/source/docker-compose.prod.yml",
+        "/data/coolify/source/docker-compose.custom.yml"
+      ],
+      "envFile": "/data/coolify/source/.env",
+      "project": "source",
+      "composeService": "redis",
+      "clients": ["coolify"]
+    },
+    {
+      "name": "discovery",
+      "kind": "discovery",
+      "container": "hatchkit-docker-discovery",
+      "compose": "/data/coolify/proxy/docker-compose.yml",
+      "composeService": "hatchkit-docker-discovery"
     }
   ],
   "coolifySync": {
@@ -42,8 +93,11 @@
     "proxies": ["<server-uuid>", "<other-server-uuid>"],
     "services": [
       {"uuid": "<service-uuid>", "app": "uptime-kuma", "container": "uptime-kuma-<service-uuid>", "kind": "kuma"},
-      {"uuid": "<service-uuid>", "app": "postgres", "container": "postgres-<service-uuid>", "kind": "postgres", "part": "database"}
+      {"uuid": "<service-uuid>", "app": "postgres", "container": "postgres-<service-uuid>", "kind": "postgres", "part": "database"},
+      {"uuid": "<service-uuid>", "app": "valkey", "container": "valkey-<service-uuid>", "kind": "valkey", "part": "database"}
     ],
-    "standalonePostgres": ["<database-uuid>"]
+    "standalonePostgres": ["<database-uuid>"],
+    "standaloneRedis": ["<redis-uuid>"],
+    "standaloneMongo": ["<mongo-uuid>"]
   }
 }

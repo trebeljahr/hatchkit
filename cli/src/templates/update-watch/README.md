@@ -235,7 +235,7 @@ app image through the repository's own pipeline:
 
 The scanner keeps reporting what is still there; nothing here resets a deadline.
 
-# Automatic service patches (Traefik, Uptime Kuma, Postgres)
+# Automatic service patches (Traefik, Uptime Kuma, Postgres, Redis, Valkey, MongoDB, discovery broker)
 
 `service-patches.py` applies patch releases (same major.minor, higher patch) of
 Coolify's proxy (Traefik) and Uptime Kuma, and new builds of the official
@@ -245,10 +245,30 @@ rebuild of the running `X.Y-alpine` tag (a new digest, usually Alpine package
 fixes); the compose must name `postgres:X.Y-alpine@sha256:…`. Never a major
 jump, never an app image (those ship through the app's own pipeline).
 
+Redis, Valkey and MongoDB (`kind: redis | valkey | mongo`) take a higher patch
+of the running major.minor (7.2.16 -> 7.2.17, 7.0.45 -> 7.0.48) or Docker Hub's
+rebuild of the running `X.Y.Z` tag. Never another minor: MongoDB changes its
+feature compatibility version per `X.Y`, Redis and Valkey may change the RDB
+format. The running version comes from the server binary (`redis-server
+--version`, `mongod --version`) and the variant from the container (`-alpine`
+when `/etc/alpine-release` exists), so the compose may still name a floating
+tag or a bare digest (`redis:7.2`, `mongo:9`, `mongo@sha256:…`). The first
+patch rewrites the line to `X.Y.Z@sha256:…`; a tag that is current but not
+pinned is pinned once ("pins the running tag by digest"). Only official images
+(`redis`, `valkey/valkey`, `mongo`) are accepted. Redis needs 7.0 or newer
+(`PEXPIRETIME`).
+
+The discovery broker (`kind: discovery`) is hatchkit's own image. It is rebuilt
+on the host when its Python Alpine base (`io.hatchkit.security.original-image`)
+has a higher patch of the same minor or a rebuild of the same tag. The base
+digest of a rebuild is kept in the label `io.hatchkit.rebuild.base`; an image
+without that label is rebuilt once.
+
 When: hourly timer. A patch that fixes an update-watch advisory goes at the next
 run. Any other patch waits until it is `minAgeHours` old (24) and the hour is
 inside `window` (03:00-05:00 UTC). A failure pauses that service until
-`service-patches.py clear <target>`.
+`service-patches.py clear <target>`. A run that has spent `runMinutes` (30)
+starts no further patch; the remaining targets go in the next hourly run.
 
 How, per target:
 
@@ -284,6 +304,71 @@ How, per target:
   outage is the stop, the snapshot, two canaries and the recreate (about half a
   minute for a 70 MB database), inside the window. The guard and egress checks
   run right after a landing.
+- Redis, Valkey, MongoDB: the same order as Postgres. The new image must print
+  the running major.minor. Clean stop, the data volume (`/data`, MongoDB
+  `/data/db`) rsynced to the snapshot directory, then the old image (by image
+  ID) and the new image each start on one copy with no network and the live
+  limits. They must read the same data:
+  - Redis/Valkey: per database, the count of keys that have no expiry or expire
+    later than 30 minutes after the canaries start (a Lua `KEYS` + `PEXPIRETIME`
+    pass, so every key is read). Keys that expire sooner are left out: they may
+    run out between the two reads. `DBSIZE` is therefore compared on durable
+    keys, not on all keys.
+  - MongoDB: per database (without `local` and `config`), the same collection
+    names with the same exact `countDocuments({})`.
+  Then `docker compose up -d --no-deps --force-recreate <service>` on the
+  pinned digest, the policy `imageId` pin moves, the container must be healthy
+  (or, without a health check, still running after 5 s), answer `PING`, and
+  hold every database (MongoDB: every collection) it held before the stop.
+  `clients` are waited on and reported as for Postgres. Rollback puts back
+  compose, pin and image on the same data. A container with no data volume
+  (a cache inside a service) is not stopped first: the new image must start
+  and answer in a canary, then the service is recreated.
+- Discovery broker: `docker build --no-cache` with the Dockerfile on stdin
+  (no build context): `FROM <running image> AS previous`, `FROM
+  python:X.Y.Z-alpine@sha256:…`, `apk upgrade`, `COPY --from=previous
+  /app/discovery.py`. The SHA-256 of `/app/discovery.py` must equal the running
+  image's, so only the base moves. The image is
+  `localhost/hatchkit-security/docker-discovery:<YYYYMMDD>[-n]`. Canary: no
+  network, the live user, groups, env and socket mount, until the compose
+  health test passes. Then the broker alone is recreated in the proxy compose;
+  it must be healthy, the proxy must stay healthy, and every routed hostname
+  must answer as before. Traefik keeps its last configuration while the broker
+  restarts and reconnects by itself; the sweep does not prove the reconnect.
+  A failed or test run deletes the new image; the previous image stays for
+  rollback.
+
+Credentials and the canaries:
+
+- Redis/Valkey: the canary runs the live command and environment. The env goes
+  through a 0600 file in the snapshot directory, deleted after the last start,
+  as for Postgres. Bind mounts (a `redis.conf`) are mounted read-only. A
+  `--requirepass` in the command is passed as it is in the live container.
+- MongoDB: no credential reaches the canary. It runs `mongod --bind_ip
+  127.0.0.1 --dbpath /data/db` with no environment and no config file. Without
+  the root variables the image starts without access control, and a replica-set
+  member starts as a standalone, so it needs no key file and no peers.
+- Reads on the live container never put a password on a host command line:
+  `redis-cli` gets `REDISCLI_AUTH` from the container's own `REDIS_PASSWORD`
+  (`passwordEnv` names another variable) inside `sh -c`, and `mongosh`
+  authenticates in its script from `process.env.MONGO_INITDB_ROOT_*`.
+
+Coolify's own containers:
+
+- `coolify-redis` can be a target with `"floating": true`. Coolify downloads
+  `/data/coolify/source/docker-compose.yml` again on every upgrade, so that file
+  is never edited. The loop pulls the tag the file names (`redis:7-alpine`) by
+  digest, runs the same canaries, points the local tag at the new image and
+  recreates the service with all of Coolify's compose files (`composeFiles`,
+  `envFile`). That is what Coolify's next upgrade would do anyway. A floating
+  tag that moved to another minor is refused. While
+  `/data/coolify/source/upgrade.sh` runs, the plan waits.
+- `coolify-db` is not covered. The Postgres kind needs a digest-pinned image
+  line, and the only place for one is `docker-compose.custom.yml`. A pin there
+  overrides Coolify's own line for good, also when Coolify moves to a new
+  Postgres major with its `docker-compose.postgres-upgrade.yml`. Stopping the
+  database also stops Coolify, which starts the jobs this loop would wait on.
+  Coolify's upgrade pulls and recreates it with every Coolify release.
 
 Coolify keeps its own copy of the proxy compose (`Server.proxy`) and of each
 service compose and writes it back to the host on a proxy restart or redeploy.
@@ -293,10 +378,13 @@ locally instead, and `sync-coolify` (run on the host that runs Coolify) follows
 them: when a host file differs from Coolify's copy by exactly the image line and
 the container runs that image, it updates the copy and its change hashes (for a
 service also the raw compose and `service_applications.image`, or
-`service_databases.image` for an entry with `"part": "database"`). A standalone
-Postgres (`standalonePostgres: [<uuid>]`) has no stored compose: Coolify writes
-it from `standalone_postgresqls.image` at start, so that field follows the
-running image. The PHP goes to `php` on stdin, never into the container's /tmp,
+`service_databases.image` for an entry with `"part": "database"`; a Valkey or
+Redis inside a service is such a part). A standalone database
+(`standalonePostgres`, `standaloneRedis`, `standaloneMongo`: lists of UUIDs)
+has no stored compose: Coolify writes it from the model's `image` field at
+start, so that field follows the running image. In the proxy compose both the
+Traefik line and the discovery broker line may have moved; each is checked
+against the container that runs it. The PHP goes to `php` on stdin, never into the container's /tmp,
 where host-integrity would report it. Anything else is refused and listed under
 Needs you.
 

@@ -182,6 +182,13 @@ rotation URL, scopes, and `hatchkit config add <provider>` command.
   A known-exploited image-package finding (fix reported) on the running image
   is patched at once, outside the window and age wait, when the candidate's own
   `apk` shows the fixed version; otherwise the plan lists it as `exploitedUnfixed`.
+  Redis, Valkey, MongoDB (`kind: redis|valkey|mongo`): a higher patch of the
+  running major.minor or a rebuild of the tag, version read from the server
+  binary, compose left pinned as `X.Y.Z@sha256`; old and new image must read the
+  same durable keys / document counts from one snapshot copy. `floating: true`
+  (Coolify's own `coolify-redis`) moves the local tag and never edits Coolify's
+  file. `kind: discovery` rebuilds the broker image on a new Python Alpine base
+  with the running `discovery.py` (hash compared).
   Kuma security overlay (`overlay --target --packages`): a local
   `localhost/hatchkit-overlay/uptime-kuma:<tag>-hk<n>` FROM the pinned
   upstream digest with only those Debian packages upgraded; `run` leaves it for

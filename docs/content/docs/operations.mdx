@@ -75,6 +75,34 @@ Status files live under `/var/lib/hatchkit-backups/` on the host:
 
 Detailed image reports remain private under `/var/lib/hatchkit-security/image-reports`. Investigate a failed or stale check before changing its policy. Uninstall commands remove their scheduled checks; inspect retained reports before removing evidence.
 
+### Automatic service patches
+
+`host updates install` also copies `service-patches.py` and its hourly timer. It does not enable them. Write `/etc/hatchkit-security/service-patches.json` from `service-patches.example.json`, then run `systemctl enable --now hatchkit-service-patches.timer`.
+
+Each target names one container and its compose file. The loop takes only releases that keep the data format:
+
+| Kind | What counts as a patch | Proof before the swap |
+|---|---|---|
+| `traefik` | Higher patch of the same minor | No-network canary with the live command; every routed hostname answers before and after. |
+| `kuma` | Higher patch of the same minor (`-rootless`) | Canary on a copy of the data; monitor, user and notification counts match. |
+| `postgres` | Higher minor of the same major, or a rebuild of the `X.Y-alpine` tag | Old and new image read one snapshot copy to the same tables and exact row counts. |
+| `redis`, `valkey` | Higher patch of the same minor, or a rebuild of the `X.Y.Z` tag | Old and new image read one snapshot copy to the same count of durable keys per database. |
+| `mongo` | Higher patch of the same `X.Y`, or a rebuild of the `X.Y.Z` tag | Old and new image read one snapshot copy to the same collections and exact document counts. |
+| `discovery` | Higher patch or a rebuild of the broker's Python Alpine base | Local rebuild with the same `discovery.py` (hash compared), no-network canary, routed-hostname sweep. |
+
+A patch that fixes an update-watch advisory runs at the next hourly pass. Any other patch waits until the release is 24 hours old and the hour is inside the window (03:00 to 05:00 UTC by default). A database is stopped for the snapshot, the two canaries and the recreate.
+
+Redis, Valkey and MongoDB targets may start from a floating tag or a bare digest. The first patch rewrites the image line to `X.Y.Z@sha256:…`. Passwords stay inside the containers: the Redis canary gets the live environment from a 0600 file, and the MongoDB canary runs without access control on a no-network copy.
+
+A failed check puts back the compose file, the image and the container-policy pin, then pauses that target. The digest lists it under Needs you until `service-patches.py clear <target>`. Test a target without a new release:
+
+```bash
+sudo python3 /opt/hatchkit-backups/service-patches.py plan
+sudo python3 /opt/hatchkit-backups/service-patches.py run --target <name> --to <running tag> --force-rollback
+```
+
+On the host that runs Coolify, `coolifySync` keeps Coolify's stored compose and image fields in step, so a Coolify restart does not put the old image back. Coolify's own `coolify-redis` can be a `floating` target. `coolify-db` is not covered; Coolify's upgrade recreates it. The template [README](https://github.com/trebeljahr/hatchkit/blob/main/cli/src/templates/update-watch/README.md) has the details.
+
 ## Additional maintenance components
 
 AIDE file checks, kernel-audit configuration, and the independent security monitor have maintained source templates and Ansible/maintenance entry points. They are not additional `hatchkit host` subcommands.

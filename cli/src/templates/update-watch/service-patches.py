@@ -9,6 +9,14 @@ minor of the same major (18.6 -> 18.7, same on-disk format) and an upstream
 rebuild of the running tag (same tag, new digest: Alpine package fixes) as a
 patch. Never a major jump, never an app image.
 
+Redis, Valkey and MongoDB (kinds `redis`, `valkey`, `mongo`) take a higher patch
+of the running major.minor (7.2.16 -> 7.2.17, 7.0.45 -> 7.0.46) or a rebuild of
+the running tag, and leave the compose pinned as `X.Y.Z@sha256:...`. The running
+version is read from the server binary, so a compose that still names a floating
+tag (`redis:7.2`, `mongo:9`, a bare digest) is taken over by the first patch.
+The hatchkit-built discovery broker (kind `discovery`) is rebuilt on the host
+when its Python Alpine base has a newer patch or a rebuild.
+
 What `run` does, once an hour:
 
   1. Reads the update-watch ledger (never writes it) for advisories against the
@@ -39,6 +47,16 @@ What `run` does, once an hour:
        hold the same tables with the same exact row counts in both. Then
        recreated on the new digest (imageId pin follows, as for Traefik);
        healthy, the same tables in every database, listed clients healthy.
+       Redis / Valkey / MongoDB — the new image must print the same major.minor.
+       Stopped cleanly, the data volume snapshotted; the old image and then
+       the new image each start on one copy with no network and must read the
+       same data (Redis/Valkey: per database, the keys that have no expiry or
+       expire later than a fixed horizon; MongoDB: per database, the same
+       collections with the same exact document counts). Recreated on the new
+       digest, pin moved, healthy, data still there, listed clients healthy.
+       Discovery broker — a new local image FROM the pinned base digest with
+       the same /app/discovery.py (hash compared), a no-network canary on the
+       live socket mount, then the routed-hostname sweep as for Traefik.
   5. Any failed check rolls back to the previous compose file, image and policy
      (Kuma: also the data snapshot; Postgres: none needed, a minor release of
      one major reads the same data directory) and pauses that target until
@@ -107,7 +125,26 @@ KINDS = {
     # major.minor-alpine only: '18-alpine' floats and 'alpine3.24' pins a base we would never leave.
     'postgres': {'repository': 'library/postgres', 'image': 'postgres', 'watch': None,
                  'tag': r'(\d+)\.(\d+)-alpine', 'line': r'postgres[:@]'},
+    # Exact X.Y.Z tags only (Debian default or -alpine, whichever the container runs).
+    'redis': {'repository': 'library/redis', 'image': 'redis', 'watch': None,
+              'tag': r'(\d+)\.(\d+)\.(\d+)(?:-alpine)?', 'line': r'redis([:@]|$)'},
+    'valkey': {'repository': 'valkey/valkey', 'image': 'valkey/valkey', 'watch': None,
+               'tag': r'(\d+)\.(\d+)\.(\d+)(?:-alpine)?', 'line': r'valkey/valkey([:@]|$)'},
+    'mongo': {'repository': 'library/mongo', 'image': 'mongo', 'watch': None,
+              'tag': r'(\d+)\.(\d+)\.(\d+)', 'line': r'mongo([:@]|$)'},
+    # The broker image is built here; what is watched is its Python Alpine base.
+    'discovery': {'repository': 'library/python', 'image': 'python', 'watch': None,
+                  'tag': r'(\d+)\.(\d+)\.(\d+)-alpine', 'line': r'localhost/hatchkit-security/docker-discovery:'},
 }
+STORE_KINDS = ('redis', 'valkey', 'mongo')
+STORE = {'redis': {'server': 'redis-server', 'cli': 'redis-cli', 'data': '/data'},
+         'valkey': {'server': 'valkey-server', 'cli': 'valkey-cli', 'data': '/data'},
+         'mongo': {'server': 'mongod', 'data': '/data/db'}}
+STORE_REF = re.compile(r'(?P<repo>[^:@]+)(?::(?P<tag>[^@]+))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?')
+STORE_VERSION = re.compile(r'\bv=?(\d+)\.(\d+)\.(\d+)')
+DISCOVERY_REPO = 'localhost/hatchkit-security/docker-discovery'
+ORIGINAL_LABEL = 'io.hatchkit.security.original-image'
+BASE_LABEL = 'io.hatchkit.rebuild.base'
 # Local security overlays. `localhost/` makes the name a registry host no pull
 # can resolve to Docker Hub, so nobody else's image can ever arrive under it.
 OVERLAY_REPOS = {'kuma': 'localhost/hatchkit-overlay/uptime-kuma'}
@@ -448,8 +485,14 @@ def traefik_version(container):
 
 
 def traefik_canary(live, ref, workdir):
-    """New image, live command and read-only mounts, no network; its own health test must pass."""
-    name = 'hatchkit-patch-canary-traefik'
+    command_canary(live, ref, workdir, 'hatchkit-patch-canary-traefik')
+
+
+def command_canary(live, ref, workdir, name, identity=False):
+    """New image, live command and read-only mounts, no network; its own health test must pass.
+
+    `identity` also carries the live user and supplementary groups (the broker
+    reads the Docker socket through a group)."""
     run(['docker', 'rm', '-f', name])
     config = live['Config']
     env_file = Path(workdir) / 'canary.env'
@@ -458,6 +501,11 @@ def traefik_canary(live, ref, workdir):
     args = ['docker', 'run', '-d', '--name', name, '--network', 'none', '--read-only', '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges:true', '--tmpfs', '/tmp', '--memory', '512m',
             '--pids-limit', '128', '--env-file', str(env_file), '--label', 'io.hatchkit.service-patch=canary']
+    if identity:
+        if config.get('User'):
+            args += ['--user', config['User']]
+        for group in (live.get('HostConfig') or {}).get('GroupAdd') or []:
+            args += ['--group-add', str(group)]
     for mount in live.get('Mounts') or []:
         source = mount.get('Name') if mount.get('Type') == 'volume' else mount.get('Source')
         args += ['-v', '%s:%s:ro' % (source, mount['Destination'])]
@@ -630,7 +678,7 @@ def canary_run_args(live, name, volume, destination, ref, env_file=None):
         args += ['--pids-limit', str(host['PidsLimit'])]
     for path, options in sorted((host.get('Tmpfs') or {}).items()):
         args += ['--tmpfs', path + (':' + options if options else '')]
-    return args + ['-v', volume + ':' + destination, ref]
+    return args + (['-v', volume + ':' + destination] if volume else []) + [ref]
 
 
 def kuma_canary(live, ref, data_dir, counts):
@@ -1020,7 +1068,532 @@ def patch_postgres(target, new_ref, force_rollback, log):
     raise RolledBack(reason, rollback_problem, verified=problem is None)
 
 
-PATCHERS = {'traefik': patch_traefik, 'kuma': patch_kuma, 'postgres': patch_postgres}
+# ---------------------------------------------------------------- Redis, Valkey, MongoDB
+
+# The password stays inside the container: the CLI reads it from the container's own environment.
+REDIS_SH = ('if [ -n "${%s:-}" ]; then REDISCLI_AUTH="${%s}"; VALKEYCLI_AUTH="${%s}"; '
+            'export REDISCLI_AUTH VALKEYCLI_AUTH; fi; exec "$@"')
+# Keys that cannot have expired between two reads: no expiry, or one later than the horizon (ms).
+REDIS_DURABLE = ("local t=tonumber(ARGV[1]) local n=0 for _,k in ipairs(redis.call('KEYS','*')) do "
+                 "local e=redis.call('PEXPIRETIME',k) if e==-1 or e>t then n=n+1 end end return n")
+REDIS_HORIZON = 30 * 60 * 1000
+# `local` grows a startup-log row per start and `config` holds session bookkeeping; neither is user data.
+MONGO_SHAPE = '''const admin = db.getSiblingDB('admin');
+if (process.env.MONGO_INITDB_ROOT_USERNAME && process.env.MONGO_INITDB_ROOT_PASSWORD) {
+  admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD);
+}
+db.getMongo().setReadPref('primaryPreferred');
+const out = {};
+for (const name of admin.adminCommand({listDatabases: 1, nameOnly: true}).databases.map(d => d.name).sort()) {
+  if (name === 'local' || name === 'config') continue;
+  const one = db.getSiblingDB(name);
+  const names = one.getCollectionInfos({type: 'collection'}).map(c => c.name).sort();
+  out[name] = EXACT ? Object.fromEntries(names.map(c => [c, Number(one.getCollection(c).countDocuments({}))])) : names;
+}
+print('HKSHAPE ' + JSON.stringify(out));'''
+MONGO_PING = 'quit(db.adminCommand({ping: 1}).ok === 1 ? 0 : 1)'
+
+
+def store_version(args):
+    match = STORE_VERSION.search(run(args, timeout=60).stdout)
+    return tuple(int(x) for x in match.groups()) if match else None
+
+
+def store_tag_version(kind, tag, alpine):
+    """Version of an exact tag of the variant the container runs, or None."""
+    version = tag_version(kind, tag)
+    if version and kind in ('redis', 'valkey') and tag.endswith('-alpine') != bool(alpine):
+        return None
+    return version
+
+
+def repo_digests(image, repo):
+    result = run(['docker', 'image', 'inspect', '-f', '{{json .RepoDigests}}', image])
+    rows = json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else []
+    return {row.split('@', 1)[1] for row in rows or [] if row.split('@', 1)[0] == repo}
+
+
+def store_info(target):
+    """What runs now: version from the server binary, variant from the OS, digests from the image."""
+    kind = target['kind']
+    ref = image_line(Path(target['compose']).read_text(), kind).group('ref')
+    match = STORE_REF.fullmatch(ref)
+    if not match or match.group('repo') != KINDS[kind]['image']:
+        raise PatchError('compose names %s, not an official %s image' % (ref, KINDS[kind]['image']))
+    container = target['container']
+    live = inspect(container)
+    if not live or not (live.get('State') or {}).get('Running'):
+        raise PatchError('container %s is not running' % container)
+    if live['Config'].get('Image') != ref:
+        raise PatchError('the container does not run the compose image')
+    version = store_version(['docker', 'exec', container, STORE[kind]['server'], '--version'])
+    if not version:
+        raise PatchError('cannot read the running %s version' % kind)
+    alpine = kind != 'mongo' and run(['docker', 'exec', container, 'test', '-f', '/etc/alpine-release']).returncode == 0
+    digests = repo_digests(live['Image'], KINDS[kind]['image'])
+    if match.group('digest'):
+        digests.add(match.group('digest'))
+    tag = match.group('tag')
+    pinned = bool(match.group('digest')) and store_tag_version(kind, tag or '', alpine) == version
+    return {'ref': ref, 'tag': tag, 'version': version, 'alpine': alpine, 'digests': digests, 'pinned': pinned}
+
+
+def discovery_info(target):
+    """The broker's base: Python version from its original-image label, digest from the rebuild label."""
+    container = target['container']
+    live = inspect(container)
+    if not live or not (live.get('State') or {}).get('Running'):
+        raise PatchError('container %s is not running' % container)
+    ref = image_line(Path(target['compose']).read_text(), 'discovery').group('ref')
+    if live['Config'].get('Image') != ref:
+        raise PatchError('the container does not run the compose image')
+    result = run(['docker', 'image', 'inspect', '-f', '{{json .Config.Labels}}', live['Image']], check=True)
+    labels = json.loads(result.stdout) or {}
+    original = re.fullmatch(r'python:(\d+\.\d+\.\d+-alpine)', labels.get(ORIGINAL_LABEL) or '')
+    if not original:
+        raise PatchError('the broker image has no python:X.Y.Z-alpine %s label' % ORIGINAL_LABEL)
+    base = labels.get(BASE_LABEL) or ''
+    digest = base.split('@', 1)[1] if '@' in base else None
+    return {'ref': ref, 'tag': original.group(1), 'version': tag_version('discovery', original.group(1)),
+            'alpine': True, 'digests': {digest} if digest else set(), 'pinned': bool(digest)}
+
+
+def pick_pinned(kind, info, tags):
+    """Highest patch of the running major.minor; at the running version a new digest, or a ref still to pin."""
+    current, best = info['version'], None
+    for tag in tags:
+        version = store_tag_version(kind, tag['name'], info['alpine'])
+        if not version or version[:2] != current[:2] or version < current or not tag.get('digest'):
+            continue
+        if version == current and info['pinned'] and tag['digest'] in info['digests']:
+            continue
+        if best is None or version > best[0]:
+            best = (version, tag)
+    return best
+
+
+def coolify_upgrade_running():
+    return run(['pgrep', '-f', '/data/coolify/source/upgrade.sh']).returncode == 0
+
+
+def plan_pinned(target, state, now, config, forced_tag=None, fetch=None):
+    kind = target['kind']
+    info = discovery_info(target) if kind == 'discovery' else store_info(target)
+    current = info['version']
+    floating = bool(target.get('floating')) and kind in STORE_KINDS
+    if floating:
+        # Coolify's own compose: the tag stays as Coolify wrote it; only its image moves.
+        if not info['tag'] or '@' in info['ref']:
+            raise PatchError('a floating target needs a plain tag in the compose file')
+        if forced_tag and forced_tag != info['tag']:
+            raise PatchError('--to must be the compose tag %s for a floating target' % info['tag'])
+        tags = [t for t in hub_tags(kind, info['tag'], fetch) if t['name'] == info['tag'] and t.get('digest')]
+        fresh = [t for t in tags if forced_tag or t['digest'] not in info['digests']]
+        candidate = (current, fresh[0]) if fresh else None
+    else:
+        tags = hub_tags(kind, '%d.%d.' % current[:2], fetch)
+        if forced_tag:
+            version = store_tag_version(kind, forced_tag, info['alpine'])
+            if not version or version[:2] != current[:2] or version < current:
+                raise PatchError('--to must be a %s tag of the running line %s at or above the running version'
+                                 % (kind, fmt(current[:2])))
+            match = [t for t in tags if t['name'] == forced_tag]
+            if not match:
+                raise PatchError('Docker Hub has no tag ' + forced_tag)
+            candidate = (version, match[0])
+        else:
+            candidate = pick_pinned(kind, info, tags)
+    action, reason, fixes = decide(kind, current, candidate, [], state, now, config, forced=forced_tag)
+    if action == 'patch' and not forced_tag and candidate[0] == current:
+        known = candidate[1]['digest'] in info['digests']
+        reason = 'pins the running tag by digest' if known else 'rebuilt image of the running tag'
+    if floating and action == 'patch' and not forced_tag and coolify_upgrade_running():
+        action, reason = 'wait', "Coolify's own upgrade is running"
+    plan = {'target': target['name'], 'kind': kind, 'current': fmt(current), 'action': action, 'reason': reason,
+            'fixes': fixes, 'advisories': [], 'unpatchable': []}
+    if candidate:
+        plan['candidate'] = fmt(candidate[0])
+        if candidate[0] == current:
+            plan['rebuild'] = candidate[1].get('digest')
+        if action == 'patch':
+            plan['ref'] = new_ref_for(kind, candidate[0], candidate[1])
+    return plan
+
+
+def redis_cli(container, kind, args, password_env='REDIS_PASSWORD', timeout=60):
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', password_env):
+        raise PatchError('passwordEnv must be an environment variable name')
+    script = REDIS_SH % (password_env, password_env, password_env)
+    result = run(['docker', 'exec', container, 'sh', '-c', script, 'sh', STORE[kind]['cli'], '--no-auth-warning']
+                 + list(args), timeout=timeout)
+    if result.returncode:
+        raise PatchError('%s in %s failed' % (STORE[kind]['cli'], container))  # stderr may echo arguments
+    return result.stdout
+
+
+def redis_keyspace(container, kind, password_env='REDIS_PASSWORD'):
+    """{db number: keys} of a server that answers INFO."""
+    out = redis_cli(container, kind, ['INFO', 'keyspace'], password_env)
+    if '# Keyspace' not in out:
+        raise PatchError('cannot read the keyspace of %s' % container)
+    return {int(m.group(1)): int(m.group(2)) for m in re.finditer(r'^db(\d+):keys=(\d+)', out, re.M)}
+
+
+def redis_shape(container, kind, horizon, password_env='REDIS_PASSWORD'):
+    """{'db0': durable keys}: every key is read by KEYS, so data the image cannot load is missing here."""
+    shape = {}
+    for number in sorted(redis_keyspace(container, kind, password_env)):
+        out = redis_cli(container, kind, ['-n', str(number), 'EVAL', REDIS_DURABLE, '0', str(horizon)],
+                        password_env, timeout=600).strip()
+        if not out.isdigit():
+            raise PatchError('cannot count the keys of db%d in %s' % (number, container))
+        if int(out):
+            shape['db%d' % number] = int(out)
+    return shape
+
+
+def redis_ready(container, kind, password_env='REDIS_PASSWORD', seconds=180, sleep=time.sleep):
+    """PONG only once the data set is loaded (LOADING and NOAUTH are error replies)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not health(container)['running']:
+            return False
+        try:
+            if redis_cli(container, kind, ['PING'], password_env, timeout=15).strip() == 'PONG':
+                return True
+        except PatchError:
+            pass
+        sleep(2)
+    return False
+
+
+def mongo_shape(container, exact=True, timeout=900):
+    """{database: {collection: documents}} (exact) or {database: [collections]}."""
+    script = MONGO_SHAPE.replace('EXACT', 'true' if exact else 'false')
+    result = run(['docker', 'exec', container, 'mongosh', '--quiet', '--norc', '--eval', script], timeout=timeout)
+    line = next((l for l in result.stdout.splitlines() if l.startswith('HKSHAPE ')), None)
+    if result.returncode or not line:
+        raise PatchError('mongosh in %s failed' % container)  # its output can name users; keep it out
+    return json.loads(line[len('HKSHAPE '):])
+
+
+def mongo_ready(container, seconds=180, sleep=time.sleep):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not health(container)['running']:
+            return False
+        if run(['docker', 'exec', container, 'mongosh', '--quiet', '--norc', '--eval', MONGO_PING],
+               timeout=30).returncode == 0:
+            return True
+        sleep(2)
+    return False
+
+
+def store_live_shape(kind, container, password_env, seconds=0, sleep=time.sleep):
+    """What a running server holds, cheaply. Retried for `seconds` (a replica set elects its primary first)."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            if kind == 'mongo':
+                return mongo_shape(container, exact=False, timeout=120)
+            return sorted('db%d' % n for n in redis_keyspace(container, kind, password_env))
+        except PatchError:
+            if time.monotonic() >= deadline:
+                raise
+            sleep(3)
+
+
+def store_missing(kind, before, after):
+    """Data that was there before and is gone now. New databases or collections are a client's work."""
+    if kind == 'mongo':
+        return sorted('%s.%s' % (database, name) for database, names in before.items()
+                      for name in names if name not in (after.get(database) or []))
+    return sorted(set(before) - set(after))
+
+
+def wait_up(name, want_image, seconds, sleep=time.sleep):
+    """wait_healthy, or for a container without a health check: still running on the image after a pause."""
+    test = (((inspect(name) or {}).get('Config') or {}).get('Healthcheck') or {}).get('Test') or []
+    if test and test != ['NONE']:
+        return wait_healthy(name, want_image, seconds)
+    sleep(5)
+    state = health(name)
+    return bool(state['running']) and state['status'] == 'running' and state['image'] == want_image, state
+
+
+def store_canaries(kind, live, old_ref, new_ref, snapshot, destination, workdir, password_env='REDIS_PASSWORD'):
+    """Old image, then new image, on one copy of the stopped data. -> (old shape, new shape).
+
+    Redis/Valkey run the live command and environment (0600 env file, removed
+    after the last start) with bind mounts read-only. MongoDB runs a plain
+    standalone `mongod` with no environment: without the root variables the
+    image starts it without access control, so no credential reaches the
+    canary and a replica-set member needs no peers. `snapshot` None (no data
+    volume): only the new image is started and must answer."""
+    name = volume = 'hatchkit-patch-canary-' + kind
+    config = live['Config']
+    env_file = None
+    extra = []
+    if kind == 'mongo':
+        command = ['mongod', '--bind_ip', '127.0.0.1', '--dbpath', destination]
+    else:
+        env_file = Path(workdir) / 'canary.env'
+        env_file.write_text(''.join(e + '\n' for e in config.get('Env') or [] if '\n' not in e))
+        env_file.chmod(0o600)
+        for mount in live.get('Mounts') or []:
+            if mount.get('Type') == 'bind':
+                extra += ['-v', '%s:%s:ro' % (mount['Source'], mount['Destination'])]
+        command = list(config.get('Cmd') or [])
+        if config.get('Entrypoint'):
+            extra += ['--entrypoint', config['Entrypoint'][0]]
+            command = config['Entrypoint'][1:] + command
+    horizon = int(time.time() * 1000) + REDIS_HORIZON
+    shapes = []
+    run(['docker', 'rm', '-f', name])
+    run(['docker', 'volume', 'rm', volume])
+    try:
+        if snapshot is not None:
+            run(['docker', 'volume', 'create', volume], check=True)
+            run(['rsync', '-a', '--delete', str(snapshot) + '/', str(volume_path(volume)) + '/'], timeout=900, check=True)
+        for label, ref in (('old', old_ref), ('new', new_ref)) if snapshot is not None else (('new', new_ref),):
+            args = canary_run_args(live, name, volume if snapshot is not None else None, destination, ref, env_file)
+            run(args[:-1] + extra + [ref] + command, timeout=60, check=True)
+            ready = mongo_ready(name) if kind == 'mongo' else redis_ready(name, kind, password_env)
+            if not ready:
+                raise PatchError('%s-image canary never answered' % label)
+            if snapshot is not None:
+                shapes.append(mongo_shape(name) if kind == 'mongo' else redis_shape(name, kind, horizon, password_env))
+            run(['docker', 'stop', '-t', '60', name], timeout=120)
+            run(['docker', 'rm', '-f', name])
+    finally:
+        if env_file:
+            env_file.unlink(missing_ok=True)
+        run(['docker', 'rm', '-f', name])
+        run(['docker', 'volume', 'rm', volume])
+    if snapshot is not None and shapes[0] != shapes[1]:
+        raise PatchError('canary data %s differs from the old image on the same data %s' % (shapes[1], shapes[0]))
+    return shapes
+
+
+def patch_store(target, new_ref, force_rollback, log):
+    kind = target['kind']
+    spec = STORE[kind]
+    container = target['container']
+    compose = Path(target['compose'])
+    floating = bool(target.get('floating'))
+    password_env = target.get('passwordEnv', 'REDIS_PASSWORD')
+    live = inspect(container)
+    if not live or not (live.get('State') or {}).get('Running'):
+        raise PatchError('container %s is not running' % container)
+    old_text = compose.read_text()
+    old_ref = image_line(old_text, kind).group('ref')
+    # A floating target keeps Coolify's own file; the local tag is pointed at the new image instead.
+    new_text = old_text if floating else replace_image(old_text, kind, new_ref)[0]
+    if old_ref == new_ref and not force_rollback:
+        raise PatchError('compose already names ' + new_ref)
+    if live['Config'].get('Image') != old_ref:
+        raise PatchError('the container does not run the compose image')
+    mounts = [m for m in live.get('Mounts') or [] if m.get('Type') == 'volume' and m['Destination'] == spec['data']]
+    if len(mounts) > 1:
+        raise PatchError('expected one %s data volume, found %d' % (kind, len(mounts)))
+    mount = mounts[0] if mounts else None
+    old_image = live['Image']
+    new_image = pull(new_ref)
+    running = store_version(['docker', 'exec', container, spec['server'], '--version'])
+    coming = store_version(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', spec['server'], new_ref,
+                            '--version'])
+    if not running or not coming or running[:2] != coming[:2] or coming < running:
+        raise PatchError('new image runs %s %s, the container runs %s'
+                         % (kind, fmt(coming) if coming else '?', fmt(running) if running else '?'))
+    before = store_live_shape(kind, container, password_env)
+    snap = SNAPSHOTS / target['name']
+    snap.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (snap / 'data').mkdir(exist_ok=True, mode=0o700)
+    shutil.copy2(compose, snap / 'compose.before.yml')
+    project = target.get('project') or compose.parent.name
+    service = target['composeService']
+    files = target.get('composeFiles') or [str(compose)]
+    base = ['docker', 'compose', '-p', project]
+    if target.get('envFile'):
+        base += ['--env-file', target['envFile']]
+    for path in files:
+        base += ['-f', path]
+
+    def up(image):
+        if floating and run(['docker', 'tag', image, old_ref]).returncode:
+            return 1
+        return run(base + ['up', '-d', '--no-deps', '--force-recreate', service], timeout=300,
+                   cwd=str(compose.parent)).returncode
+
+    def verify(want_image):
+        ok, state = wait_up(container, want_image, 180)
+        if not ok:
+            return '%s not up on the expected image (%s)' % (kind, state.get('status'))
+        if kind != 'mongo' and not redis_ready(container, kind, password_env):
+            return '%s does not answer PING' % kind
+        try:
+            now_shape = store_live_shape(kind, container, password_env, seconds=120)
+        except PatchError as error:
+            return str(error)
+        gone = store_missing(kind, expected['shape'], now_shape)
+        return 'data missing after the swap: ' + ', '.join(gone[:8]) if gone else None
+
+    # MongoDB: the collections seen before the stop. Redis/Valkey: the databases that hold
+    # durable keys in the snapshot (a database of short-lived keys may be empty by then).
+    expected = {'shape': before if kind == 'mongo' else []}
+    shapes = None
+    with tempfile.TemporaryDirectory(dir=snap) as workdir:
+        if mount:
+            # A clean stop gives a copy the canaries open without recovery.
+            run(['docker', 'stop', '-t', '120', container], timeout=180, check=True)
+            snapshot = run(['rsync', '-a', '--delete', str(volume_path(mount['Name'])) + '/', str(snap / 'data') + '/'],
+                           timeout=900)
+            try:
+                if snapshot.returncode:
+                    raise PatchError('data snapshot failed')
+                shapes = store_canaries(kind, live, old_image, new_ref, snap / 'data',
+                                        mount['Destination'], workdir, password_env)
+                log('canaries agree: %s' % shapes[1])
+                if kind != 'mongo':
+                    expected['shape'] = sorted(shapes[1])
+            except Exception:
+                run(['docker', 'start', container])
+                raise
+        else:
+            store_canaries(kind, live, old_image, new_ref, None, spec['data'], workdir, password_env)
+            log('canary answered; the container keeps no data volume')
+    policy_before, pinned = policy_pin(container, new_image)
+    try:
+        write_atomic(compose, new_text)
+        problem = 'compose up failed' if up(new_image) else None
+        problem = problem or verify(new_image)
+    except Exception as error:  # whatever broke, put the old image back on the same data
+        problem = 'crashed during the swap: %s' % error
+    if problem is None and not force_rollback:
+        clients = client_health(target.get('clients') or [])
+        return {'from': old_ref, 'to': new_ref, 'data': shapes[1] if shapes else None, 'clients': clients,
+                'snapshot': str(snap / 'data') if mount else None}
+    reason = problem or 'operator test: forced rollback after every check passed'
+    log('rolling back: ' + reason)
+    write_atomic(compose, old_text)
+    if pinned:
+        write_policy(policy_before)
+    rollback_problem = ('compose up failed' if up(old_image) else None) or verify(old_image)
+    raise RolledBack(reason, rollback_problem, verified=problem is None)
+
+
+# ---------------------------------------------------------------- discovery broker
+
+def discovery_dockerfile(old_ref, base_ref, user):
+    """cli/src/templates/docker-discovery/Dockerfile on a new base, with the running image's own discovery.py."""
+    return '\n'.join([
+        'FROM %s AS previous' % old_ref,
+        'FROM ' + base_ref,
+        'USER root',
+        'RUN apk update && apk upgrade --no-cache && update-ca-certificates',
+        'COPY --from=previous --chmod=0444 /app/discovery.py /app/discovery.py',
+        'RUN chmod 0755 /app && chmod 0444 /app/discovery.py',
+        'ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1',
+        'LABEL %s="%s" %s="%s"' % (ORIGINAL_LABEL, base_ref.split('@', 1)[0], BASE_LABEL, base_ref),
+        'USER ' + user,
+        'ENTRYPOINT ["python3", "/app/discovery.py"]', ''])
+
+
+def file_hash(ref, path):
+    result = run(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', ref, path], timeout=60)
+    return result.stdout.split()[0] if result.returncode == 0 and result.stdout.split() else None
+
+
+def patch_discovery(target, base_ref, force_rollback, log):
+    container = target['container']
+    compose = Path(target['compose'])
+    proxy_dir = compose.parent
+    proxy = target.get('proxy', 'coolify-proxy')
+    live = inspect(container)
+    if not live or not (live.get('State') or {}).get('Running'):
+        raise PatchError('container %s is not running' % container)
+    old_text = compose.read_text()
+    old_ref = image_line(old_text, 'discovery').group('ref')
+    if live['Config'].get('Image') != old_ref:
+        raise PatchError('the container does not run the compose image')
+    user = live['Config'].get('User') or ''
+    if not re.fullmatch(r'\d+(:\d+)?', user) or user.split(':')[0] == '0':
+        raise PatchError('the broker does not run as a numeric non-root user (User=%r)' % user)
+    old_image = live['Image']
+    code = file_hash(old_image, '/app/discovery.py')
+    if not code:
+        raise PatchError('cannot read /app/discovery.py from the running image')
+    pull(base_ref)
+    stamp = now_utc().strftime('%Y%m%d')
+    new_ref, n = '%s:%s' % (DISCOVERY_REPO, stamp), 1
+    while image_id(new_ref):
+        n += 1
+        new_ref = '%s:%s-%d' % (DISCOVERY_REPO, stamp, n)
+    log('building %s from %s' % (new_ref, base_ref))
+    run(['docker', 'build', '--no-cache', '-t', new_ref, '-'], input=discovery_dockerfile(old_ref, base_ref, user),
+        timeout=1800, check=True)
+    landed = False
+    try:
+        new_image = image_id(new_ref)
+        if not new_image or file_hash(new_ref, '/app/discovery.py') != code:
+            raise PatchError('the rebuilt image does not carry the running discovery.py')
+        new_text = replace_image(old_text, 'discovery', new_ref)[0]
+        snap = SNAPSHOTS / target['name']
+        snap.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=snap) as workdir:
+            command_canary(live, new_ref, workdir, 'hatchkit-patch-canary-discovery', identity=True)
+        log('canary passed')
+        hosts = routed_hosts(proxy_dir)
+        before = statuses(hosts)
+        log('%d routed hosts checked before' % len(hosts))
+        backup = proxy_dir / 'backups' / ('docker-compose.before-service-patch-%s.yml'
+                                          % now_utc().strftime('%Y%m%dT%H%M%SZ'))
+        backup.parent.mkdir(exist_ok=True)
+        shutil.copy2(compose, backup)
+        policy_before, pinned = policy_pin(container, new_image)
+
+        def up():
+            return run(['docker', 'compose', '-f', str(compose), 'up', '-d', '--no-deps', '--force-recreate',
+                        target.get('composeService', 'hatchkit-docker-discovery')], timeout=300,
+                       cwd=str(proxy_dir)).returncode
+
+        def verify(want_image):
+            ok, state = wait_healthy(container, want_image, 120)
+            if not ok:
+                return 'broker not healthy on the expected image (%s)' % state.get('status')
+            time.sleep(5)
+            if health(proxy)['status'] != 'healthy':
+                return 'the proxy is not healthy after the broker restart'
+            worse = regressions(before, statuses(hosts))
+            if worse:
+                time.sleep(8)
+                again = statuses(worse)
+                worse = [h for h in worse if again.get(h, '000') in BAD_STATUS]
+            return 'routes stopped answering: ' + ', '.join(worse[:8]) if worse else None
+
+        try:
+            write_atomic(compose, new_text)
+            problem = 'compose up failed' if up() else None
+            problem = problem or verify(new_image)
+        except Exception as error:  # whatever broke, put the old broker back
+            problem = 'crashed during the swap: %s' % error
+        if problem is None and not force_rollback:
+            landed = True
+            return {'from': old_ref, 'to': new_ref, 'base': base_ref, 'hostsChecked': len(hosts), 'backup': str(backup)}
+        reason = problem or 'operator test: forced rollback after every check passed'
+        log('rolling back: ' + reason)
+        write_atomic(compose, old_text)
+        if pinned:
+            write_policy(policy_before)
+        rollback_problem = ('compose up failed' if up() else None) or verify(old_image)
+        raise RolledBack(reason, rollback_problem, verified=problem is None)
+    finally:
+        if not landed:
+            run(['docker', 'image', 'rm', new_ref])
+
+
+PATCHERS = {'traefik': patch_traefik, 'kuma': patch_kuma, 'postgres': patch_postgres,
+            'redis': patch_store, 'valkey': patch_store, 'mongo': patch_store, 'discovery': patch_discovery}
 
 
 # ---------------------------------------------------------------- planning
@@ -1041,7 +1614,7 @@ def current_version(target):
 
 def new_ref_for(kind, version, tag):
     ref = KINDS[kind]['image'] + ':' + tag['name']
-    if kind in ('traefik', 'postgres'):
+    if kind != 'kuma':
         digest = tag.get('digest') or ''
         if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
             raise PatchError('Docker Hub gave no digest for ' + ref)
@@ -1051,6 +1624,8 @@ def new_ref_for(kind, version, tag):
 
 def plan_target(target, state, ledger, now, config, forced_tag=None, fetch=None, versions=None, apk_fixed=None):
     kind = target['kind']
+    if kind in STORE_KINDS or kind == 'discovery':
+        return plan_pinned(target, state, now, config, forced_tag, fetch)
     current = current_version(target)
     advisories = advisories_for(ledger, kind, current)
     prefix = {'traefik': 'v%d.%d.' % current[:2], 'postgres': '%d.' % current[0]}.get(kind, '%d.%d.' % current[:2])
@@ -1153,23 +1728,34 @@ foreach ($args['proxies'] as $p) {
     $server = App\Models\Server::where('uuid', $p['server'])->firstOrFail();
     $path = rtrim($server->proxyPath(), '/') . '/docker-compose.yml';
     $host = base64_decode(hk_remote($server, 'base64 -w0 ' . escapeshellarg($path)), true);
-    $running = hk_remote($server, "docker inspect -f '{{.Config.Image}}' coolify-proxy");
     $db = (string) $server->proxy->get('last_saved_proxy_configuration');
     if ($host === false || $host === '') { $r['status'] = 'refused'; $r['reason'] = 'cannot read the host file'; }
-    elseif (rtrim($db) === rtrim($host)) { $r['status'] = 'in-sync'; $r['image'] = (hk_line($db, $p['prefix']) ?? [3 => null])[3]; }
+    elseif (rtrim($db) === rtrim($host)) { $r['status'] = 'in-sync'; $r['image'] = (hk_line($db, $p['lines'][0]['prefix']) ?? [3 => null])[3]; }
     else {
-      [$swap, $why] = hk_swap($db, $host, $p['prefix']);
-      if (!$swap) { $r['status'] = 'refused'; $r['reason'] = $why; }
-      elseif ($running !== $swap[2]) { $r['status'] = 'refused'; $r['reason'] = 'the proxy does not run the host file image'; }
-      elseif (!preg_match($p['pattern'], $swap[2])) { $r['status'] = 'refused'; $r['reason'] = 'unexpected image ' . $swap[2]; }
+      // The proxy file holds Traefik and the discovery broker; each may have moved since the last run.
+      $candidate = $db; $from = []; $to = []; $why = null;
+      foreach ($p['lines'] as $l) {
+        $a = hk_line($candidate, $l['prefix']); $b = hk_line($host, $l['prefix']);
+        if (!$a && !$b && !$l['required']) continue;
+        if (!$a || !$b) { $why = 'no single image line'; break; }
+        if ($a[3] === $b[3]) continue;
+        if (substr_count($candidate, $a[0]) !== 1) { $why = 'image line not unique'; break; }
+        $running = hk_remote($server, "docker inspect -f '{{.Config.Image}}' " . escapeshellarg($l['container']));
+        if ($running !== $b[3]) { $why = $l['container'] . ' does not run the host file image'; break; }
+        if (!preg_match($l['pattern'], $b[3])) { $why = 'unexpected image ' . $b[3]; break; }
+        $candidate = str_replace($a[0], $b[0], $candidate); $from[] = $a[3]; $to[] = $b[3];
+      }
+      if (!$why && !$to) $why = 'image lines already match but files differ';
+      if (!$why && rtrim($candidate) !== rtrim($host)) $why = 'host file differs from Coolify beyond the image line';
+      if ($why) { $r['status'] = 'refused'; $r['reason'] = $why; }
       else {
-        App\Services\ProxyPortParser::fromConfiguration($swap[0]);
-        $r += ['from' => $swap[1], 'to' => $swap[2], 'status' => $apply ? 'updated' : 'would-update'];
+        App\Services\ProxyPortParser::fromConfiguration($candidate);
+        $r += ['from' => implode(', ', $from), 'to' => implode(', ', $to), 'status' => $apply ? 'updated' : 'would-update'];
         if ($apply) {
           $saved = $server->proxy->get('last_saved_settings');
           $applied = $server->proxy->get('last_applied_settings');
-          $hash = md5(base64_encode($swap[0]));
-          $server->proxy->last_saved_proxy_configuration = $swap[0];
+          $hash = md5(base64_encode($candidate));
+          $server->proxy->last_saved_proxy_configuration = $candidate;
           $server->proxy->last_saved_settings = $hash;
           if ($saved && $saved === $applied) { $server->proxy->last_applied_settings = $hash; }
           $server->save();
@@ -1215,17 +1801,19 @@ foreach ($args['services'] as $s) {
   $out[] = $r;
 }
 // Standalone databases: Coolify writes their compose from the model at start, so only the image field follows.
+$models = ['postgres' => 'App\Models\StandalonePostgresql', 'redis' => 'App\Models\StandaloneRedis', 'mongo' => 'App\Models\StandaloneMongodb'];
 foreach ($args['standalone'] ?? [] as $s) {
   $r = ['kind' => 'standalone', 'database' => $s['uuid']];
   try {
-    $db = App\Models\StandalonePostgresql::where('uuid', $s['uuid'])->firstOrFail();
+    $class = $models[$s['type']];
+    $db = $class::where('uuid', $s['uuid'])->firstOrFail();
     $running = hk_remote($db->destination->server, "docker inspect -f '{{.Config.Image}}' " . escapeshellarg($s['uuid']));
     if ($db->image === $running) { $r['status'] = 'in-sync'; $r['image'] = $running; }
     elseif (!preg_match($s['pattern'], $running)) { $r['status'] = 'refused'; $r['reason'] = 'unexpected image ' . $running; }
-    elseif (!preg_match($s['pattern'], (string) $db->image) && !preg_match('/^postgres:\d+(\.\d+)?-alpine$/', (string) $db->image)) { $r['status'] = 'refused'; $r['reason'] = 'Coolify names ' . $db->image; }
+    elseif (!preg_match($s['pattern'], (string) $db->image) && !preg_match($s['loose'], (string) $db->image)) { $r['status'] = 'refused'; $r['reason'] = 'Coolify names ' . $db->image; }
     else {
       $r += ['from' => $db->image, 'to' => $running, 'status' => $apply ? 'updated' : 'would-update'];
-      if ($apply) { Illuminate\Support\Facades\DB::table('standalone_postgresqls')->where('id', $db->id)->update(['image' => $running]); }
+      if ($apply) { Illuminate\Support\Facades\DB::table($db->getTable())->where('id', $db->id)->update(['image' => $running]); }
     }
   } catch (Throwable $e) { $r['status'] = 'refused'; $r['reason'] = substr(get_class($e) . ': ' . $e->getMessage(), 0, 200); }
   $out[] = $r;
@@ -1234,11 +1822,21 @@ echo json_encode($out), "\n";
 '''
 
 SYNC_PREFIXES = {'traefik': 'traefik', 'kuma': ['louislam/uptime-kuma:', OVERLAY_REPOS['kuma'] + ':'],
-                 'postgres': 'postgres:'}
+                 'postgres': 'postgres:', 'redis': ['redis:', 'redis@'], 'valkey': ['valkey/valkey:', 'valkey/valkey@'],
+                 'mongo': ['mongo:', 'mongo@'], 'discovery': DISCOVERY_REPO + ':'}
 SYNC_PATTERNS = {'traefik': '/^traefik(:v\\d+\\.\\d+\\.\\d+)?@sha256:[0-9a-f]{64}$/',
                  'kuma': ('/^(louislam\\/uptime-kuma:\\d+\\.\\d+\\.\\d+-rootless|'
                           'localhost\\/hatchkit-overlay\\/uptime-kuma:\\d+\\.\\d+\\.\\d+-rootless-hk\\d+)$/'),
-                 'postgres': '/^postgres:\\d+\\.\\d+-alpine@sha256:[0-9a-f]{64}$/'}
+                 'postgres': '/^postgres:\\d+\\.\\d+-alpine@sha256:[0-9a-f]{64}$/',
+                 'redis': '/^redis:\\d+\\.\\d+\\.\\d+(-alpine)?@sha256:[0-9a-f]{64}$/',
+                 'valkey': '/^valkey\\/valkey:\\d+\\.\\d+\\.\\d+(-alpine)?@sha256:[0-9a-f]{64}$/',
+                 'mongo': '/^mongo:\\d+\\.\\d+\\.\\d+@sha256:[0-9a-f]{64}$/',
+                 'discovery': '/^localhost\\/hatchkit-security\\/docker-discovery:\\d{8}(-\\d+)?$/'}
+# What Coolify may still name for a standalone database before its first sync.
+SYNC_LOOSE = {'postgres': '/^postgres:\\d+(\\.\\d+)?-alpine$/',
+              'redis': '/^redis(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$/',
+              'mongo': '/^mongo(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$/'}
+SYNC_STANDALONE = (('postgres', 'standalonePostgres'), ('redis', 'standaloneRedis'), ('mongo', 'standaloneMongo'))
 
 
 SYNC_USER = 'www-data'
@@ -1247,13 +1845,18 @@ SYNC_USER = 'www-data'
 def sync_coolify(sync, apply):
     """Follow patched host files in Coolify's own copies. Prints and returns no compose text."""
     args = {'apply': apply,
-            'proxies': [{'server': s, 'prefix': SYNC_PREFIXES['traefik'], 'pattern': SYNC_PATTERNS['traefik']}
+            'proxies': [{'server': s, 'lines': [
+                {'prefix': SYNC_PREFIXES['traefik'], 'pattern': SYNC_PATTERNS['traefik'],
+                 'container': 'coolify-proxy', 'required': True},
+                {'prefix': SYNC_PREFIXES['discovery'], 'pattern': SYNC_PATTERNS['discovery'],
+                 'container': 'hatchkit-docker-discovery', 'required': False}]}
                         for s in sync.get('proxies') or []],
             'services': [{'uuid': s['uuid'], 'app': s['app'], 'container': s['container'],
                           'part': s.get('part', 'application'),
                           'prefix': SYNC_PREFIXES[s.get('kind', 'kuma')], 'pattern': SYNC_PATTERNS[s.get('kind', 'kuma')]}
                          for s in sync.get('services') or []],
-            'standalone': [{'uuid': u, 'pattern': SYNC_PATTERNS['postgres']} for u in sync.get('standalonePostgres') or []]}
+            'standalone': [{'uuid': u, 'type': kind, 'pattern': SYNC_PATTERNS[kind], 'loose': SYNC_LOOSE[kind]}
+                           for kind, key in SYNC_STANDALONE for u in sync.get(key) or []]}
     container = sync.get('container', 'coolify')
     # The script goes over stdin: a file in the container's /tmp is exactly what
     # host-integrity's temp-file detector reports (and mails).
@@ -1310,9 +1913,18 @@ def attempt_target(target, plan, force_rollback, log):
     return attempt
 
 
+def run_minutes(config):
+    return float(config.get('runMinutes', 30))
+
+
+def over_budget(started, now, config):
+    """True once a run has spent `runMinutes` (30): no further patch is started in it."""
+    return (now - started).total_seconds() > run_minutes(config) * 60
+
+
 def after_landing(kind=None):
     units = ['hatchkit-update-watch.service', 'hatchkit-container-policy.service']
-    if kind == 'postgres':  # both key on the container name, which a recreate keeps; prove it at once
+    if kind == 'postgres' or kind in STORE_KINDS:  # both key on the container name, which a recreate keeps; prove it at once
         units += ['hatchkit-database-guard-check.service', 'hatchkit-database-egress-check.service']
     for unit in units:
         run(['systemctl', 'start', '--no-block', unit])
@@ -1438,6 +2050,11 @@ def locked(args, work):
             plan = plan_target(target, record, ledger, now, config, forced_tag=args.to)
         except Exception as error:
             plan = {'target': target['name'], 'action': 'error', 'reason': str(error)[:300]}
+        if args.mode == 'run' and plan['action'] == 'patch' and not args.target and over_budget(now, now_utc(), config):
+            # Many targets can come due in one window; the rest go in the next hourly run,
+            # well inside the unit's start timeout.
+            plan.update(action='wait', reason='this run used its %g minutes; next hourly run' % run_minutes(config))
+            plan.pop('ref', None)
         record.update(lastPlan=plan, kind=target['kind'])
         plans.append(plan)
         if args.mode == 'run' and plan['action'] == 'patch':

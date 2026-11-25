@@ -196,11 +196,26 @@ SERVICE_PATCH_STATUS = 'service-patch-status.json'
 SERVICE_PATCH_TIMER = 'hatchkit-service-patches.timer'
 SERVICE_PATCH_LIMIT = 3 * 3600
 SERVICE_PATCH_COMMAND = 'sudo python3 /opt/hatchkit-backups/service-patches.py'
-SERVICE_NAMES = {'traefik': 'Traefik', 'kuma': 'Uptime Kuma'}
+SERVICE_NAMES = {'traefik': 'Traefik', 'kuma': 'Uptime Kuma', 'discovery': 'the Traefik discovery broker'}
+# Several targets share these kinds, so the target's own name leads.
+DATABASE_NAMES = {'postgres': 'Postgres', 'redis': 'Redis', 'valkey': 'Valkey', 'mongo': 'MongoDB'}
+PATCH_PROOF = {
+    'kuma': 'Monitors, users and notifications are unchanged and the page answers.',
+    'postgres': 'The old and the new image read the same tables and row counts from a copy of the data first.',
+    'redis': 'The old and the new image read the same keys from a copy of the data first.',
+    'valkey': 'The old and the new image read the same keys from a copy of the data first.',
+    'mongo': 'The old and the new image read the same collections and document counts from a copy of the data first.',
+}
+
+
+def service_label(name, kind):
+    if kind in DATABASE_NAMES:
+        return '%s (%s)' % (name, DATABASE_NAMES[kind])
+    return SERVICE_NAMES.get(kind, name)
 
 
 def service_patch_items(work, now, units=UNITS):
-    """Automatic patch releases of Traefik and Uptime Kuma (update-watch/service-patches.py).
+    """Automatic patches of Traefik, Uptime Kuma, databases and the discovery broker (update-watch/service-patches.py).
 
     A landed patch rides along under Fixed automatically for a day. A failed or
     rolled-back one pauses that service and stays under Needs you until cleared.
@@ -225,7 +240,7 @@ def service_patch_items(work, now, units=UNITS):
                           'command': 'systemctl status ' + SERVICE_PATCH_TIMER})
     for name, record in sorted((status.get('targets') or {}).items()):
         record = record if isinstance(record, dict) else {}
-        label = SERVICE_NAMES.get(record.get('kind'), name)
+        label = service_label(name, record.get('kind'))
         plan = record.get('lastPlan') or {}
         if plan.get('action') == 'error':
             unchecked.append({'what': 'Automatic patches of %s could not check for releases: %s.'
@@ -253,14 +268,17 @@ def service_patch_items(work, now, units=UNITS):
             if attempt.get('status') != 'landed' or attempt.get('test') or now - verified >= dt.timedelta(hours=26):
                 continue
             detail = 'A canary on the new image passed first. '
-            if record.get('kind') == 'traefik':
+            if record.get('kind') in ('traefik', 'discovery'):
                 hosts = (attempt.get('detail') or {}).get('hostsChecked')
                 detail += 'Every routed hostname (%s) answered after the swap as before it.' % hosts
             else:
-                detail += 'Monitors, users and notifications are unchanged and the page answers.'
+                detail += PATCH_PROOF.get(record.get('kind'), PATCH_PROOF['kuma'])
             if attempt.get('fixes'):
                 detail += ' Fixes ' + ', '.join(str(f) for f in attempt['fixes']) + '.'
-            fixed.append({'what': 'Patched %s %s to %s.' % (label, attempt.get('from'), attempt.get('to')),
+            what = 'Patched %s %s to %s.' % (label, attempt.get('from'), attempt.get('to'))
+            if attempt.get('from') == attempt.get('to'):  # same version, rebuilt image (base package fixes)
+                what = 'Moved %s %s to its rebuilt image.' % (label, attempt.get('to'))
+            fixed.append({'what': what,
                           'detail': detail, 'command': SERVICE_PATCH_COMMAND + ' status'})
     sync = status.get('coolifySync') or {}
     if sync.get('error'):
@@ -269,7 +287,9 @@ def service_patch_items(work, now, units=UNITS):
                       'command': SERVICE_PATCH_COMMAND + ' sync-coolify'})
     for row in sync.get('results') or []:
         if isinstance(row, dict) and row.get('status') == 'refused':
-            which = 'proxy of server ' + str(row.get('server')) if row.get('kind') == 'proxy' else 'service ' + str(row.get('app') or row.get('service'))
+            which = {'proxy': 'proxy of server ' + str(row.get('server')),
+                     'standalone': 'database ' + str(row.get('database'))}.get(
+                         row.get('kind'), 'service ' + str(row.get('app') or row.get('service')))
             needs.append({'what': 'Coolify\'s copy of the %s does not match the host: %s.' % (which, row.get('reason') or 'refused'),
                           'detail': 'A Coolify proxy restart or redeploy would write Coolify\'s copy back to the host.',
                           'command': SERVICE_PATCH_COMMAND + ' sync-coolify'})

@@ -218,6 +218,24 @@ class WhenItSends(DigestCase):
         self.assertIn('Every routed hostname (31) answered', item['detail'])
         self.assertIn('Fixes GHSA-xxxx.', item['detail'])
 
+    def test_database_and_broker_patches_are_named_by_target_and_kind(self):
+        landed = {'status': 'landed', 'from': '7.2.16', 'to': '7.2.16', 'verifiedAt': NOW.isoformat()}
+        (self.work / digest.SERVICE_PATCH_STATUS).write_text(json.dumps({'checkedAt': NOW.isoformat(), 'targets': {
+            'app-cache': {'kind': 'redis', 'attempts': [landed]},
+            'app-mongo': {'kind': 'mongo', 'attempts': [dict(landed, **{'from': '7.0.45', 'to': '7.0.46'})]},
+            'discovery': {'kind': 'discovery', 'attempts': [
+                {'status': 'rolled-back', 'from': '3.14.9', 'to': '3.14.10', 'error': 'broker not healthy'}]}},
+            'coolifySync': {'results': [{'kind': 'standalone', 'database': 'db1', 'status': 'refused',
+                                         'reason': 'Coolify names redis:8'}]}}))
+        self.run_digest()
+        sections = self.sent[0][1]['sections']
+        fixed = {i['what']: i['detail'] for i in sections['fixed']}
+        self.assertIn('same keys', fixed['Moved app-cache (Redis) 7.2.16 to its rebuilt image.'])
+        self.assertIn('document counts', fixed['Patched app-mongo (MongoDB) 7.0.45 to 7.0.46.'])
+        whats = [i['what'] for i in sections['needs']]
+        self.assertIn('Automatic patch of the Traefik discovery broker 3.14.9 to 3.14.10 was rolled back.', whats)
+        self.assertIn("Coolify's copy of the database db1 does not match the host: Coolify names redis:8.", whats)
+
     def test_a_rolled_back_service_patch_needs_the_owner_until_cleared(self):
         failed = {'status': 'rolled-back', 'from': '3.7.17', 'to': '3.7.18', 'error': 'routes stopped answering: a.test'}
         self.write_patches([failed])

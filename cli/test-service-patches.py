@@ -1,4 +1,5 @@
-"""Automatic Traefik / Uptime Kuma patch releases: what may be patched and when, the
+"""Automatic patches of Traefik, Uptime Kuma, Postgres, Redis, Valkey, MongoDB and the
+discovery broker: what may be patched and when, the
 compose edit, the policy pin and its file-integrity record, and the swap with its
 rollback against a fake Docker. The live canary/rollback proof is recorded in
 cli/src/templates/update-watch/README.md.
@@ -437,6 +438,518 @@ class PostgresSwap(unittest.TestCase):
         self.assertEqual(restores, [])
 
 
+OLD_DIGEST = 'sha256:' + 'a' * 64
+REDIS_COMPOSE = """services:
+  cache-x:
+    image: 'redis:7.2'
+    command: "redis-server --requirepass SECRET_THAT_MUST_NOT_LEAK --appendonly yes"
+"""
+MONGO_COMPOSE = "services:\n  mongo-x:\n    image: 'mongo@%s'\n" % OLD_DIGEST
+REDIS_TAGS = [tag('7.2.16', digest=OLD_DIGEST), tag('7.2.17'), tag('7.2.17-alpine'), tag('7.2'), tag('7.4.0'),
+              tag('7.2.18-rc1'), tag('7.2.17-bookworm'), tag('8.0.0')]
+
+
+def info(version, **over):
+    row = {'ref': 'redis:7.2', 'tag': '7.2', 'version': version, 'alpine': False, 'digests': {OLD_DIGEST},
+           'pinned': False}
+    row.update(over)
+    return row
+
+
+class StoreVersions(unittest.TestCase):
+    def test_only_an_exact_tag_of_the_running_minor_and_variant_is_picked(self):
+        version, picked = sp.pick_pinned('redis', info((7, 2, 16)), REDIS_TAGS)
+        self.assertEqual((version, picked['name']), ((7, 2, 17), '7.2.17'), 'no alpine, rc, bookworm, 7.4 or 8')
+        version, picked = sp.pick_pinned('redis', info((7, 2, 16), alpine=True), REDIS_TAGS)
+        self.assertEqual(picked['name'], '7.2.17-alpine')
+        self.assertIsNone(sp.pick_pinned('mongo', info((7, 0, 45)), [tag('7.1.0'), tag('8.0.1'), tag('7.0.44'), tag('7.0')]))
+        self.assertEqual(sp.pick_pinned('valkey', info((9, 0, 1)), [tag('9.0.2'), tag('9.1.0')])[0], (9, 0, 2))
+
+    def test_at_the_running_version_a_rebuild_counts_and_a_floating_ref_is_pinned_once(self):
+        same = [tag('7.2.16', digest=OLD_DIGEST)]
+        self.assertEqual(sp.pick_pinned('redis', info((7, 2, 16)), same)[1]['digest'], OLD_DIGEST, 'not pinned yet')
+        pinned = info((7, 2, 16), pinned=True)
+        self.assertIsNone(sp.pick_pinned('redis', pinned, same))
+        self.assertEqual(sp.pick_pinned('redis', pinned, [tag('7.2.16')])[1]['digest'], DIGEST, 'rebuilt tag')
+        self.assertIsNone(sp.pick_pinned('redis', pinned, [tag('7.2.16', digest=None)]), 'no digest, no pin')
+
+    def plan(self, kind, state, tags, target=None, hour=3, **options):
+        target = dict({'name': 'app-cache', 'kind': kind, 'container': 'cache-x'}, **(target or {}))
+        with patch.object(sp, 'store_info', return_value=state), patch.object(sp, 'discovery_info', return_value=state), \
+                patch.object(sp, 'coolify_upgrade_running', return_value=options.pop('upgrading', False)):
+            return sp.plan_target(target, {}, {}, NOW.replace(hour=hour), CONFIG, fetch=lambda url: {'results': tags},
+                                  **options)
+
+    def test_plan_pins_the_patch_by_digest_and_never_leaves_the_minor(self):
+        plan = self.plan('redis', info((7, 2, 16)), REDIS_TAGS)
+        self.assertEqual((plan['action'], plan['ref'], plan['candidate']), ('patch', 'redis:7.2.17@' + DIGEST, '7.2.17'))
+        self.assertEqual(self.plan('redis', info((7, 2, 16)), REDIS_TAGS, hour=14)['action'], 'wait')
+        with self.assertRaises(sp.PatchError):
+            self.plan('redis', info((7, 2, 16)), REDIS_TAGS, forced_tag='7.4.0')
+        with self.assertRaises(sp.PatchError):
+            self.plan('redis', info((7, 2, 16)), REDIS_TAGS, forced_tag='7.2.17-alpine')
+        mongo = self.plan('mongo', info((7, 0, 45), ref='mongo@' + OLD_DIGEST, tag=None), [tag('7.0.46'), tag('8.0.0')])
+        self.assertEqual(mongo['ref'], 'mongo:7.0.46@' + DIGEST)
+        valkey = self.plan('valkey', info((9, 0, 1)), [tag('9.0.1')])
+        self.assertEqual((valkey['ref'], valkey['reason']), ('valkey/valkey:9.0.1@' + DIGEST, 'rebuilt image of the running tag'))
+
+    def test_a_running_tag_that_only_needs_its_pin_says_so(self):
+        plan = self.plan('redis', info((7, 2, 16)), [tag('7.2.16', digest=OLD_DIGEST)])
+        self.assertEqual((plan['action'], plan['reason'], plan['ref']),
+                         ('patch', 'pins the running tag by digest', 'redis:7.2.16@' + OLD_DIGEST))
+        self.assertEqual(self.plan('redis', info((7, 2, 16), pinned=True), [tag('7.2.16', digest=OLD_DIGEST)])['action'], 'none')
+
+    def test_a_floating_target_follows_only_its_own_tag_and_yields_to_a_coolify_upgrade(self):
+        state = info((7, 4, 12), ref='redis:7-alpine', tag='7-alpine', alpine=True)
+        tags = [tag('7-alpine'), tag('7.4.13-alpine'), tag('7-alpine3.22')]
+        floating = {'floating': True}
+        plan = self.plan('redis', state, tags, floating)
+        self.assertEqual((plan['action'], plan['ref']), ('patch', 'redis:7-alpine@' + DIGEST))
+        self.assertEqual(self.plan('redis', state, [tag('7-alpine', digest=OLD_DIGEST)], floating)['action'], 'none')
+        self.assertEqual(self.plan('redis', state, tags, floating, upgrading=True)['action'], 'wait')
+        with self.assertRaises(sp.PatchError):
+            self.plan('redis', state, tags, floating, forced_tag='7.4.13-alpine')
+        with self.assertRaises(sp.PatchError):
+            self.plan('redis', info((7, 2, 16), ref='redis@' + OLD_DIGEST, tag=None), tags, floating)
+
+    def test_the_discovery_base_is_rebuilt_on_a_python_patch_or_an_unknown_base_digest(self):
+        state = {'ref': sp.DISCOVERY_REPO + ':20261023', 'tag': '3.14.9-alpine', 'version': (3, 14, 9), 'alpine': True,
+                 'digests': set(), 'pinned': False}
+        tags = [tag('3.14.9-alpine'), tag('3.14.10-alpine'), tag('3.14.10'), tag('3.15.0-alpine'), tag('3.14-alpine')]
+        plan = self.plan('discovery', state, tags, {'name': 'discovery'})
+        self.assertEqual((plan['action'], plan['ref']), ('patch', 'python:3.14.10-alpine@' + DIGEST))
+        first = self.plan('discovery', state, tags[:1], {'name': 'discovery'})
+        self.assertEqual((first['action'], first['ref']), ('patch', 'python:3.14.9-alpine@' + DIGEST), 'base digest unknown')
+        known = dict(state, digests={DIGEST}, pinned=True)
+        self.assertEqual(self.plan('discovery', known, tags[:1], {'name': 'discovery'})['action'], 'none')
+
+
+class StoreInfo(unittest.TestCase):
+    def read(self, kind, compose_text, image, version_line, alpine=False, digests=()):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        compose = Path(folder.name, 'docker-compose.yml')
+        compose.write_text(compose_text)
+
+        def fake_run(args, timeout=120, check=False, input=None, cwd=None):
+            if args[:3] == ['docker', 'image', 'inspect']:
+                return NS(returncode=0, stdout=json.dumps(list(digests)), stderr='')
+            if args[-1] == '--version':
+                return NS(returncode=0, stdout=version_line, stderr='')
+            return NS(returncode=0 if alpine else 1, stdout='', stderr='')
+        live = {'State': {'Running': True}, 'Image': 'sha256:id', 'Config': {'Image': image}}
+        with patch.object(sp, 'run', fake_run), patch.object(sp, 'inspect', return_value=live):
+            return sp.store_info({'kind': kind, 'container': 'c', 'compose': str(compose)})
+
+    def test_the_version_comes_from_the_binary_and_the_digests_from_the_image(self):
+        got = self.read('redis', REDIS_COMPOSE, 'redis:7.2', 'Redis server v=7.2.16 sha=00000000:0 malloc=jemalloc-5.3.0',
+                        digests=['redis@' + OLD_DIGEST, 'other/redis@' + DIGEST])
+        self.assertEqual((got['version'], got['alpine'], got['digests'], got['pinned']),
+                         ((7, 2, 16), False, {OLD_DIGEST}, False))
+        got = self.read('mongo', MONGO_COMPOSE, 'mongo@' + OLD_DIGEST, 'db version v7.0.45\nBuild Info: {')
+        self.assertEqual((got['version'], got['tag'], got['digests'], got['pinned']), ((7, 0, 45), None, {OLD_DIGEST}, False))
+        pinned = "services:\n  v:\n    image: 'valkey/valkey:9.0.1-alpine@%s'\n" % OLD_DIGEST
+        got = self.read('valkey', pinned, 'valkey/valkey:9.0.1-alpine@' + OLD_DIGEST, 'Valkey server v=9.0.1 sha=0', alpine=True)
+        self.assertEqual((got['version'], got['pinned']), ((9, 0, 1), True))
+
+    def test_a_derived_image_or_a_container_on_another_image_is_refused(self):
+        with self.assertRaises(sp.PatchError):
+            self.read('redis', REDIS_COMPOSE.replace('redis:7.2', 'redis-stack:7.2'), 'redis-stack:7.2', 'v=7.2.16')
+        with self.assertRaises(sp.PatchError):
+            self.read('redis', REDIS_COMPOSE.replace('redis:7.2', 'bitnami/redis:7.2'), 'bitnami/redis:7.2', 'v=7.2.16')
+        with self.assertRaisesRegex(sp.PatchError, 'does not run the compose image'):
+            self.read('redis', REDIS_COMPOSE, 'redis:7.4', 'v=7.4.1')
+
+
+class StoreReads(unittest.TestCase):
+    def test_the_redis_password_never_enters_a_host_command_line(self):
+        calls = []
+
+        def fake_run(args, timeout=120, check=False, input=None, cwd=None):
+            calls.append(args)
+            if 'EVAL' in args:
+                return NS(returncode=0, stdout='41\n' if args[args.index('-n') + 1] == '0' else '0\n', stderr='')
+            return NS(returncode=0, stdout='# Keyspace\ndb0:keys=50,expires=9,avg_ttl=1\ndb3:keys=2,expires=2\n', stderr='')
+        with patch.object(sp, 'run', fake_run):
+            self.assertEqual(sp.redis_shape('cache-x', 'redis', 1234), {'db0': 41}, 'a db of expiring keys only is left out')
+        for args in calls:
+            self.assertEqual(args[:5], ['docker', 'exec', 'cache-x', 'sh', '-c'])
+            self.assertIn('REDISCLI_AUTH="${REDIS_PASSWORD}"', args[5])
+            self.assertNotIn('-a', args)
+            self.assertNotIn('-e', args, 'no docker exec -e NAME=value either')
+        with self.assertRaises(sp.PatchError):
+            sp.redis_cli('cache-x', 'redis', ['PING'], password_env='X; echo injected')
+
+    def test_an_error_reply_is_not_a_keyspace(self):
+        reply = NS(returncode=0, stdout='NOAUTH Authentication required.\n', stderr='')
+        with patch.object(sp, 'run', return_value=reply):
+            with self.assertRaises(sp.PatchError):
+                sp.redis_keyspace('cache-x', 'redis')
+
+    def test_mongo_counts_come_from_one_marked_line_and_credentials_from_the_container_env(self):
+        out = 'Warning: something\nHKSHAPE {"app": {"users": 12, "games": 3400}, "admin": {"system.users": 1}}\n'
+        calls = []
+        with patch.object(sp, 'run', side_effect=lambda args, **k: calls.append(args) or NS(returncode=0, stdout=out, stderr='')):
+            self.assertEqual(sp.mongo_shape('mongo-x'), {'app': {'users': 12, 'games': 3400}, 'admin': {'system.users': 1}})
+        script = calls[0][-1]
+        self.assertIn('process.env.MONGO_INITDB_ROOT_PASSWORD', script)
+        self.assertIn("name === 'local' || name === 'config'", script)
+        self.assertFalse([a for a in calls[0] if a in ('-u', '-p', '--password')])
+        with patch.object(sp, 'run', return_value=NS(returncode=1, stdout='MongoServerError: Authentication failed', stderr='')):
+            with self.assertRaisesRegex(sp.PatchError, '^mongosh in mongo-x failed$'):
+                sp.mongo_shape('mongo-x')
+
+    def test_missing_data_is_what_was_there_before(self):
+        self.assertEqual(sp.store_missing('mongo', {'app': ['a', 'b'], 'old': ['x']}, {'app': ['a', 'c']}), ['app.b', 'old.x'])
+        self.assertEqual(sp.store_missing('redis', ['db0', 'db1'], ['db0', 'db2']), ['db1'])
+
+
+class StoreCanaries(unittest.TestCase):
+    def canaries(self, kind, live, shapes, snapshot=True):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        calls, seen_env = [], []
+
+        def fake_run(args, timeout=120, check=False, input=None, cwd=None):
+            calls.append(args)
+            if args[:2] == ['docker', 'run'] and '--env-file' in args:
+                seen_env.append(Path(args[args.index('--env-file') + 1]).read_text())
+            return NS(returncode=0, stdout='', stderr='')
+        shapes = iter(shapes)
+        with patch.object(sp, 'run', fake_run), patch.object(sp, 'volume_path', return_value=Path(folder.name, 'vol')), \
+                patch.object(sp, 'redis_ready', return_value=True), patch.object(sp, 'mongo_ready', return_value=True), \
+                patch.object(sp, 'redis_shape', lambda *a: next(shapes)), patch.object(sp, 'mongo_shape', lambda *a: next(shapes)):
+            try:
+                result = sp.store_canaries(kind, live, 'sha256:old', 'new@' + DIGEST,
+                                           Path(folder.name) if snapshot else None, sp.STORE[kind]['data'], folder.name)
+            except sp.PatchError as error:
+                result = error
+        self.assertEqual(list(Path(folder.name).glob('canary.env')), [])
+        return result, [c for c in calls if c[:2] == ['docker', 'run']], seen_env
+
+    REDIS_LIVE = {'HostConfig': {'Memory': 268435456}, 'Config': {
+        'Env': ['REDIS_PASSWORD=SECRET_THAT_MUST_NOT_LEAK'], 'Entrypoint': ['docker-entrypoint.sh'],
+        'Cmd': ['redis-server', '--appendonly', 'yes']},
+        'Mounts': [{'Type': 'volume', 'Name': 'data', 'Destination': '/data'},
+                   {'Type': 'bind', 'Source': '/srv/redis.conf', 'Destination': '/usr/local/etc/redis/redis.conf'}]}
+
+    def test_redis_runs_the_live_command_with_the_env_from_a_private_file(self):
+        result, runs, env = self.canaries('redis', self.REDIS_LIVE, [{'db0': 41}, {'db0': 41}])
+        self.assertEqual(result, [{'db0': 41}, {'db0': 41}])
+        self.assertEqual([r[r.index('--entrypoint') + 2] for r in runs], ['sha256:old', 'new@' + DIGEST], 'old first, then new')
+        first = runs[0]
+        self.assertEqual(first[first.index('sha256:old') + 1:], ['redis-server', '--appendonly', 'yes'])
+        self.assertIn('/srv/redis.conf:/usr/local/etc/redis/redis.conf:ro', first)
+        self.assertEqual(first[first.index('--network') + 1], 'none')
+        self.assertEqual(env, ['REDIS_PASSWORD=SECRET_THAT_MUST_NOT_LEAK\n'] * 2)
+        self.assertNotIn('SECRET', json.dumps(runs))
+
+    def test_canaries_must_read_the_same_data(self):
+        result, _, _ = self.canaries('redis', self.REDIS_LIVE, [{'db0': 41}, {'db0': 40}])
+        self.assertRegex(str(result), 'differs from the old image')
+
+    def test_mongo_runs_standalone_without_any_credential(self):
+        live = {'HostConfig': {}, 'Mounts': [{'Type': 'bind', 'Source': '/srv/mongod.conf', 'Destination': '/etc/mongo/mongod.conf'}],
+                'Config': {'Env': ['MONGO_INITDB_ROOT_PASSWORD=SECRET_THAT_MUST_NOT_LEAK'], 'Entrypoint': ['docker-entrypoint.sh'],
+                           'Cmd': ['mongod', '--config', '/etc/mongo/mongod.conf']}}
+        shape = {'app': {'users': 12}}
+        result, runs, env = self.canaries('mongo', live, [shape, shape])
+        self.assertEqual(result, [shape, shape])
+        self.assertEqual(env, [], 'no env file: the image then starts mongod without access control')
+        for call in runs:
+            self.assertEqual(call[-5:], ['mongod', '--bind_ip', '127.0.0.1', '--dbpath', '/data/db'])
+            self.assertNotIn('--config', call)
+            self.assertFalse([a for a in call if 'mongod.conf' in a], 'no replica-set config in the canary')
+
+    def test_without_a_data_volume_only_the_new_image_is_started(self):
+        live = {'HostConfig': {}, 'Mounts': [], 'Config': {'Env': [], 'Entrypoint': ['tini', '--', 'docker-entrypoint.sh'],
+                                                             'Cmd': ['valkey-server']}}
+        result, runs, _ = self.canaries('valkey', live, [], snapshot=False)
+        self.assertEqual(result, [])
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0][-4:], ['new@' + DIGEST, '--', 'docker-entrypoint.sh', 'valkey-server'])
+        self.assertNotIn('-v', runs[0])
+
+
+class FakeStore:
+    """Enough Docker for patch_store: compose up recreates on what the file (or the moved local tag) names."""
+
+    def __init__(self, folder, compose_text, old_ref, new_fails=False, mounts=True, floating=False):
+        self.compose = Path(folder, 'docker-compose.yml')
+        self.compose.write_text(compose_text)
+        self.old_ref, self.image, self.tagged = old_ref, 'sha256:old', 'sha256:old'
+        self.new_fails, self.mounts, self.floating = new_fails, mounts, floating
+        self.calls = []
+
+    def run(self, args, timeout=120, check=False, input=None, cwd=None):
+        self.calls.append(args)
+        if args[:2] == ['docker', 'tag']:
+            self.tagged = args[2]
+        elif args[:2] == ['docker', 'compose']:
+            self.image = self.tagged if self.floating else ('sha256:new' if DIGEST in self.compose.read_text() else 'sha256:old')
+        return NS(returncode=0, stdout='', stderr='')
+
+    def inspect(self, name):
+        hits = [m.group('ref') for m in sp.IMAGE_LINE.finditer(self.compose.read_text())]
+        mounts = [{'Type': 'volume', 'Name': 'x_data', 'Destination': '/data'},
+                  {'Type': 'volume', 'Name': 'x_db', 'Destination': '/data/db'},
+                  {'Type': 'volume', 'Name': 'x_configdb', 'Destination': '/data/configdb'}] if self.mounts else []
+        return {'Image': self.image, 'State': {'Running': True}, 'HostConfig': {},
+                'Config': {'Image': hits[-1], 'Env': [], 'Healthcheck': {'Test': ['CMD', 'x']}}, 'Mounts': mounts}
+
+    def wait_healthy(self, name, image, seconds):
+        return (self.image == image and not (self.new_fails and image == 'sha256:new')), {'status': 'unhealthy'}
+
+
+class StoreSwap(unittest.TestCase):
+    def swap(self, kind='redis', compose_text=REDIS_COMPOSE, old_ref='redis:7.2', new_ref='redis:7.2.17@' + DIGEST,
+             target=None, force_rollback=False, after=None, **fake_options):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        fake = FakeStore(folder.name, compose_text, old_ref, **fake_options)
+        policy = Path(folder.name, 'policy.json')
+        policy.write_text(json.dumps({'policies': [{'selector': {'name': 'cache-x'}, 'expected': {'imageId': 'sha256:old'}}]}))
+        target = dict({'name': 'app-cache', 'kind': kind, 'container': 'cache-x', 'compose': str(fake.compose),
+                       'project': 'x', 'composeService': 'cache-x', 'clients': ['app-x']}, **(target or {}))
+        before = {'app': ['users']} if kind == 'mongo' else ['db0']
+        shapes = iter([before, before if after is None else after, before])
+        with patch.object(sp, 'run', fake.run), patch.object(sp, 'inspect', fake.inspect), \
+                patch.object(sp, 'pull', return_value='sha256:new'), patch.object(sp, 'store_version', return_value=(7, 2, 16)), \
+                patch.object(sp, 'store_live_shape', lambda *a, **k: next(shapes)), \
+                patch.object(sp, 'store_canaries', return_value=[{'db0': 41}] * 2) as canaries, \
+                patch.object(sp, 'redis_ready', return_value=True), \
+                patch.object(sp, 'volume_path', return_value=Path(folder.name, 'vol')), \
+                patch.object(sp, 'client_health', return_value={'app-x': 'healthy'}), \
+                patch.object(sp, 'wait_healthy', fake.wait_healthy), \
+                patch.object(sp, 'SNAPSHOTS', Path(folder.name, 'snap')), patch.object(sp, 'POLICY', policy), \
+                patch.object(sp, 'POLICY_RECORD', Path(folder.name, 'record.json')):
+            try:
+                result = sp.patch_store(target, new_ref, force_rollback, lambda m: None)
+            except sp.RolledBack as error:
+                result = error
+        return fake, policy, result, canaries
+
+    def pin(self, policy):
+        return json.loads(policy.read_text())['policies'][0]['expected']['imageId']
+
+    def test_a_good_patch_pins_the_floating_tag_and_recreates_only_that_service(self):
+        fake, policy, result, canaries = self.swap()
+        self.assertEqual((result['to'], result['data'], result['clients']),
+                         ('redis:7.2.17@' + DIGEST, {'db0': 41}, {'app-x': 'healthy'}))
+        self.assertIn("image: 'redis:7.2.17@%s'" % DIGEST, fake.compose.read_text())
+        self.assertIn('SECRET_THAT_MUST_NOT_LEAK', fake.compose.read_text(), 'the rest of the file is untouched')
+        self.assertEqual(self.pin(policy), 'sha256:new')
+        up = ['docker', 'compose', '-p', 'x', '-f', str(fake.compose), 'up', '-d', '--no-deps', '--force-recreate', 'cache-x']
+        self.assertLess(fake.calls.index(['docker', 'stop', '-t', '120', 'cache-x']), fake.calls.index(up))
+        self.assertEqual(canaries.call_args[0][2], 'sha256:old', 'the old canary runs the exact old image, not a tag')
+        self.assertFalse([c for c in fake.calls if c[:2] == ['docker', 'tag']])
+
+    def test_an_unhealthy_new_image_rolls_back_compose_and_pin_without_touching_data(self):
+        fake, policy, result, _ = self.swap(new_fails=True)
+        self.assertIsInstance(result, sp.RolledBack)
+        self.assertIsNone(result.rollback_problem)
+        self.assertEqual((fake.compose.read_text(), fake.image, self.pin(policy)), (REDIS_COMPOSE, 'sha256:old', 'sha256:old'))
+        self.assertEqual([c for c in fake.calls if c[0] == 'rsync' and c[-1].rstrip('/').endswith('vol')], [])
+
+    def test_data_gone_after_the_swap_rolls_back(self):
+        fake, _, result, _ = self.swap(kind='mongo', compose_text=MONGO_COMPOSE, old_ref='mongo@' + OLD_DIGEST,
+                                       new_ref='mongo:7.0.46@' + DIGEST, after={'app': []})
+        self.assertIsInstance(result, sp.RolledBack)
+        self.assertIn('data missing after the swap: app.users', result.reason)
+        self.assertEqual(fake.compose.read_text(), MONGO_COMPOSE)
+
+    def test_a_redis_database_with_durable_keys_must_still_be_there(self):
+        fake, _, result, _ = self.swap(after=[])
+        self.assertIsInstance(result, sp.RolledBack)
+        self.assertIn('data missing after the swap: db0', result.reason)
+
+    def test_mongo_snapshots_the_db_volume_only(self):
+        fake, _, result, canaries = self.swap(kind='mongo', compose_text=MONGO_COMPOSE, old_ref='mongo@' + OLD_DIGEST,
+                                              new_ref='mongo:7.0.46@' + DIGEST)
+        self.assertEqual(result['to'], 'mongo:7.0.46@' + DIGEST)
+        self.assertEqual(canaries.call_args[0][5], '/data/db')
+
+    def test_a_forced_rollback_after_passing_checks_is_marked_verified(self):
+        fake, policy, result, _ = self.swap(force_rollback=True)
+        self.assertTrue(result.verified)
+        self.assertEqual((fake.image, self.pin(policy), fake.compose.read_text()), ('sha256:old', 'sha256:old', REDIS_COMPOSE))
+
+    def test_a_floating_target_moves_the_local_tag_and_never_edits_coolifys_file(self):
+        text = "services:\n  postgres:\n    image: postgres:15-alpine\n  redis:\n    image: redis:7-alpine\n"
+        target = {'floating': True, 'composeService': 'redis', 'project': 'source', 'envFile': '/srv/.env',
+                  'composeFiles': ['/srv/a.yml', '/srv/b.yml']}
+        fake, policy, result, _ = self.swap(compose_text=text, old_ref='redis:7-alpine', new_ref='redis:7-alpine@' + DIGEST,
+                                            target=target, floating=True)
+        self.assertEqual(result['to'], 'redis:7-alpine@' + DIGEST)
+        self.assertEqual((fake.compose.read_text(), fake.image, self.pin(policy)), (text, 'sha256:new', 'sha256:new'))
+        self.assertIn(['docker', 'tag', 'sha256:new', 'redis:7-alpine'], fake.calls)
+        self.assertIn(['docker', 'compose', '-p', 'source', '--env-file', '/srv/.env', '-f', '/srv/a.yml', '-f', '/srv/b.yml',
+                       'up', '-d', '--no-deps', '--force-recreate', 'redis'], fake.calls)
+        fake, policy, result, _ = self.swap(compose_text=text, old_ref='redis:7-alpine', new_ref='redis:7-alpine@' + DIGEST,
+                                            target=target, floating=True, new_fails=True)
+        self.assertIsInstance(result, sp.RolledBack)
+        self.assertEqual((fake.tagged, fake.image, self.pin(policy)), ('sha256:old', 'sha256:old', 'sha256:old'))
+
+    def test_a_container_without_a_data_volume_is_never_stopped_for_a_snapshot(self):
+        text = "services:\n  valkey:\n    image: 'valkey/valkey:9'\n"
+        fake, _, result, canaries = self.swap(kind='valkey', compose_text=text, old_ref='valkey/valkey:9',
+                                              new_ref='valkey/valkey:9.0.1@' + DIGEST, mounts=False)
+        self.assertEqual((result['data'], result['snapshot']), (None, None))
+        self.assertFalse([c for c in fake.calls if c[:2] == ['docker', 'stop'] or c[0] == 'rsync'])
+        self.assertIsNone(canaries.call_args[0][4])
+
+    def test_a_new_image_of_another_minor_is_refused_before_anything_stops(self):
+        versions = iter([(7, 2, 16), (7, 4, 0)])
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        fake = FakeStore(folder.name, REDIS_COMPOSE, 'redis:7.2')
+        target = {'name': 'app-cache', 'kind': 'redis', 'container': 'cache-x', 'compose': str(fake.compose),
+                  'composeService': 'cache-x'}
+        with patch.object(sp, 'run', fake.run), patch.object(sp, 'inspect', fake.inspect), \
+                patch.object(sp, 'pull', return_value='sha256:new'), patch.object(sp, 'store_version', lambda a: next(versions)):
+            with self.assertRaisesRegex(sp.PatchError, 'new image runs redis 7.4.0, the container runs 7.2.16'):
+                sp.patch_store(target, 'redis:7.2.17@' + DIGEST, False, lambda m: None)
+        self.assertEqual(fake.calls, [])
+
+
+BROKER_OLD = sp.DISCOVERY_REPO + ':20261023'
+BROKER_COMPOSE = PROXY.replace('hatchkit-security/docker-discovery:20261023', BROKER_OLD)
+BASE = 'python:3.14.10-alpine@' + DIGEST
+
+
+class Discovery(unittest.TestCase):
+    def test_the_dockerfile_is_the_template_on_a_new_base_with_the_running_code(self):
+        text = sp.discovery_dockerfile(BROKER_OLD, BASE, '65532:65532')
+        lines = text.splitlines()
+        self.assertEqual(lines[:2], ['FROM %s AS previous' % BROKER_OLD, 'FROM ' + BASE])
+        self.assertIn('COPY --from=previous --chmod=0444 /app/discovery.py /app/discovery.py', lines)
+        self.assertIn('LABEL %s="python:3.14.10-alpine" %s="%s"' % (sp.ORIGINAL_LABEL, sp.BASE_LABEL, BASE), lines)
+        template = (HERE / 'src/templates/docker-discovery/Dockerfile').read_text().splitlines()
+        for line in template:
+            if line.startswith(('RUN ', 'ENV ', 'USER ', 'ENTRYPOINT ')):
+                self.assertIn(line, lines, 'the rebuild must stay in step with the template Dockerfile')
+
+    def test_the_base_is_read_from_the_image_labels(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        compose = Path(folder.name, 'docker-compose.yml')
+        compose.write_text(BROKER_COMPOSE)
+        live = {'State': {'Running': True}, 'Image': 'sha256:id', 'Config': {'Image': BROKER_OLD}}
+        target = {'kind': 'discovery', 'container': 'hatchkit-docker-discovery', 'compose': str(compose)}
+        labels = {sp.ORIGINAL_LABEL: 'python:3.14.9-alpine'}
+        with patch.object(sp, 'inspect', return_value=live), \
+                patch.object(sp, 'run', side_effect=lambda *a, **k: NS(returncode=0, stdout=json.dumps(labels), stderr='')):
+            got = sp.discovery_info(target)
+            self.assertEqual((got['version'], got['digests'], got['pinned']), ((3, 14, 9), set(), False))
+            labels[sp.BASE_LABEL] = 'python:3.14.9-alpine@' + OLD_DIGEST
+            got = sp.discovery_info(target)
+            self.assertEqual((got['digests'], got['pinned']), ({OLD_DIGEST}, True))
+            labels[sp.ORIGINAL_LABEL] = 'node:26-alpine'
+            with self.assertRaises(sp.PatchError):
+                sp.discovery_info(target)
+
+    def swap(self, new_hash='h1', force_rollback=False, new_routes_fail=False):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        compose = Path(folder.name, 'docker-compose.yml')
+        compose.write_text(BROKER_COMPOSE)
+        policy = Path(folder.name, 'policy.json')
+        policy.write_text(json.dumps({'policies': [{'selector': {'name': 'hatchkit-docker-discovery'},
+                                                    'expected': {'imageId': 'sha256:old'}}]}))
+        state = {'image': 'sha256:old', 'calls': [], 'built': []}
+
+        def fake_run(args, timeout=120, check=False, input=None, cwd=None):
+            state['calls'].append(args)
+            if args[:2] == ['docker', 'build']:
+                state['built'].append(input)
+            elif args[:2] == ['docker', 'compose']:
+                state['image'] = 'sha256:old' if BROKER_OLD in compose.read_text() else 'sha256:new'
+            return NS(returncode=0, stdout='', stderr='')
+
+        def fake_inspect(name):
+            refs = [m.group('ref') for m in sp.IMAGE_LINE.finditer(compose.read_text())]
+            return {'Image': state['image'], 'State': {'Running': True}, 'HostConfig': {'GroupAdd': ['988']}, 'Mounts': [],
+                    'Config': {'Image': refs[-1], 'User': '65532:65532'}}
+        new_ref = '%s:%s' % (sp.DISCOVERY_REPO, sp.now_utc().strftime('%Y%m%d'))
+        target = {'name': 'discovery', 'kind': 'discovery', 'container': 'hatchkit-docker-discovery', 'compose': str(compose)}
+        ok = lambda hosts, fetch=None: {h: '000' if new_routes_fail and state['image'] == 'sha256:new' else '200' for h in hosts}
+        with patch.object(sp, 'run', fake_run), patch.object(sp, 'inspect', fake_inspect), patch.object(sp, 'pull'), \
+                patch.object(sp, 'file_hash', lambda ref, path: new_hash if ref == new_ref else 'h1'), \
+                patch.object(sp, 'image_id', lambda ref: 'sha256:new' if state['built'] else None), \
+                patch.object(sp, 'command_canary') as canary, patch.object(sp, 'routed_hosts', return_value=['a.test']), \
+                patch.object(sp, 'statuses', ok), patch.object(sp, 'health', return_value={'status': 'healthy'}), \
+                patch.object(sp, 'wait_healthy', lambda name, image, seconds: (state['image'] == image, {})), \
+                patch.object(sp, 'SNAPSHOTS', Path(folder.name, 'snap')), patch.object(sp, 'POLICY', policy), \
+                patch.object(sp, 'POLICY_RECORD', Path(folder.name, 'record.json')), patch.object(sp.time, 'sleep'):
+            try:
+                result = sp.patch_discovery(target, BASE, force_rollback, lambda m: None)
+            except sp.PatchError as error:
+                result = error
+        pin = json.loads(policy.read_text())['policies'][0]['expected']['imageId']
+        return state, compose.read_text(), pin, result, new_ref, canary
+
+    def test_a_rebuild_lands_with_the_pin_and_only_the_broker_recreated(self):
+        state, text, pin, result, new_ref, canary = self.swap()
+        self.assertEqual((result['to'], result['base'], pin), (new_ref, BASE, 'sha256:new'))
+        self.assertIn("image: '%s'" % new_ref, text)
+        self.assertIn("image: 'traefik@sha256:", text, 'the Traefik line is untouched')
+        build = next(c for c in state['calls'] if c[:2] == ['docker', 'build'])
+        self.assertEqual((build[-1], '--no-cache' in build), ('-', True), 'Dockerfile over stdin, no build context')
+        self.assertTrue(state['built'][0].startswith('FROM %s AS previous\nFROM %s\n' % (BROKER_OLD, BASE)))
+        self.assertTrue(new_ref.startswith('localhost/'), 'a registry host, never a Docker Hub namespace')
+        self.assertTrue(canary.call_args[1]['identity'])
+        self.assertIn('hatchkit-docker-discovery', next(c for c in state['calls'] if c[:2] == ['docker', 'compose']))
+        self.assertNotIn(['docker', 'image', 'rm', new_ref], state['calls'])
+
+    def test_changed_code_in_the_rebuilt_image_is_refused_and_the_image_deleted(self):
+        state, text, pin, result, new_ref, _ = self.swap(new_hash='h2')
+        self.assertRegex(str(result), 'does not carry the running discovery.py')
+        self.assertEqual((text, pin), (BROKER_COMPOSE, 'sha256:old'))
+        self.assertIn(['docker', 'image', 'rm', new_ref], state['calls'])
+        self.assertFalse([c for c in state['calls'] if c[:2] == ['docker', 'compose']])
+
+    def test_failing_routes_or_a_forced_test_roll_back_and_delete_the_new_image(self):
+        for options in ({'new_routes_fail': True}, {'force_rollback': True}):
+            state, text, pin, result, new_ref, _ = self.swap(**options)
+            self.assertIsInstance(result, sp.RolledBack)
+            self.assertIsNone(result.rollback_problem)
+            self.assertEqual((text, pin, state['image']), (BROKER_COMPOSE, 'sha256:old', 'sha256:old'))
+            self.assertEqual(state['calls'][-1], ['docker', 'image', 'rm', new_ref])
+
+
+class SyncNewKinds(unittest.TestCase):
+    def test_standalone_redis_and_mongo_and_the_broker_line_are_sent(self):
+        calls = []
+        sync = {'proxies': ['srv1'], 'standaloneRedis': ['r1'], 'standaloneMongo': ['m1'], 'standalonePostgres': ['p1'],
+                'services': [{'uuid': 'u1', 'app': 'valkey', 'container': 'valkey-u1', 'kind': 'valkey', 'part': 'database'}]}
+        with patch.object(sp, 'run', side_effect=lambda args, **k: calls.append(args) or NS(returncode=0, stdout='[]\n', stderr='')):
+            sp.sync_coolify(sync, False)
+        sent = json.loads(next(a for a in calls[0] if a.startswith('HK_ARGS='))[len('HK_ARGS='):])
+        self.assertEqual([(s['uuid'], s['type']) for s in sent['standalone']], [('p1', 'postgres'), ('r1', 'redis'), ('m1', 'mongo')])
+        self.assertEqual(sent['services'][0]['prefix'], ['valkey/valkey:', 'valkey/valkey@'])
+        lines = sent['proxies'][0]['lines']
+        self.assertEqual([(l['container'], l['required']) for l in lines],
+                         [('coolify-proxy', True), ('hatchkit-docker-discovery', False)])
+        for model in ('StandalonePostgresql', 'StandaloneRedis', 'StandaloneMongodb'):
+            self.assertIn("'App\\Models\\%s'" % model, sp.SYNC_PHP)
+
+    def test_sync_patterns_accept_only_exact_pinned_refs(self):
+        def ok(kind, ref):
+            return bool(re.match(sp.SYNC_PATTERNS[kind].strip('/').replace('\\/', '/'), ref))
+        self.assertTrue(ok('redis', 'redis:7.2.17@' + DIGEST))
+        self.assertTrue(ok('redis', 'redis:7.4.13-alpine@' + DIGEST))
+        self.assertFalse(ok('redis', 'redis:7.2'))
+        self.assertFalse(ok('redis', 'redis:7.2.17'))
+        self.assertTrue(ok('mongo', 'mongo:7.0.46@' + DIGEST))
+        self.assertFalse(ok('mongo', 'mongo@' + DIGEST))
+        self.assertTrue(ok('valkey', 'valkey/valkey:9.0.1@' + DIGEST))
+        self.assertTrue(ok('discovery', sp.DISCOVERY_REPO + ':20261125-2'))
+        self.assertFalse(ok('discovery', 'hatchkit-security/docker-discovery:20261125'), 'Docker Hub namespace')
+        loose = lambda kind, ref: bool(re.match(sp.SYNC_LOOSE[kind].strip('/'), ref))
+        self.assertTrue(loose('mongo', 'mongo@' + DIGEST) and loose('mongo', 'mongo:9') and loose('redis', 'redis:7.2'))
+        self.assertFalse(loose('redis', 'bitnami/redis:7.2'))
+
+
 OVERLAY_REF = 'localhost/hatchkit-overlay/uptime-kuma:2.5.9-rootless-hk1'
 BASE_DIGEST = 'sha256:' + 'c' * 64
 OVERLAY = {'ref': OVERLAY_REF, 'n': 1, 'base': 'louislam/uptime-kuma:2.5.9-rootless@' + BASE_DIGEST,
@@ -578,6 +1091,12 @@ class State(unittest.TestCase):
         for _ in range(15):
             sp.record_attempt(state, 'kuma', {'status': 'landed'})
         self.assertEqual(len(state['targets']['kuma']['attempts']), 10)
+
+    def test_a_long_run_leaves_further_patches_to_the_next_hour(self):
+        later = lambda minutes: NOW + dt.timedelta(minutes=minutes)
+        self.assertFalse(sp.over_budget(NOW, later(29), {}))
+        self.assertTrue(sp.over_budget(NOW, later(31), {}))
+        self.assertFalse(sp.over_budget(NOW, later(31), {'runMinutes': 45}))
 
     def test_no_secret_reaches_the_output_of_a_plan(self):
         target = {'name': 'traefik', 'kind': 'traefik', 'container': 'coolify-proxy'}
