@@ -323,7 +323,9 @@ How, per target:
   `clients` are waited on and reported as for Postgres. Rollback puts back
   compose, pin and image on the same data. When the old compose line has no
   digest (`redis:7.2`), the local tag is first pointed at the image that ran:
-  a later pull may have moved it to a newer image. A container with no data volume
+  a later pull may have moved it to a newer image. After every recreate the
+  container gets the memory, swap, CPU and PID limits the old one ran with
+  (`docker update`): limits set that way are not in the compose file. A container with no data volume
   (a cache inside a service) is not stopped first: the new image must start
   and answer in a canary, then the service is recreated.
 - Discovery broker: `docker build --no-cache` with the Dockerfile on stdin

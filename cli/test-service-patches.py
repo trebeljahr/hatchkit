@@ -678,6 +678,7 @@ class FakeStore:
         self.compose = Path(folder, 'docker-compose.yml')
         self.compose.write_text(compose_text)
         self.old_ref, self.image, self.tagged = old_ref, 'sha256:old', moved_tag
+        self.host = {}
         self.new_fails, self.mounts, self.floating = new_fails, mounts, floating
         self.calls = []
 
@@ -685,7 +686,10 @@ class FakeStore:
         self.calls.append(args)
         if args[:2] == ['docker', 'tag']:
             self.tagged = args[2]
+        elif args[:2] == ['docker', 'update']:
+            self.host = dict(self.before_update)
         elif args[:2] == ['docker', 'compose']:
+            self.before_update, self.host = self.host, {}  # the compose file carries no limits
             # An unpinned line starts what the local tag points at: 'sha256:newer' models a tag a later pull moved.
             self.image = self.tagged if self.floating else ('sha256:new' if DIGEST in self.compose.read_text() else self.tagged)
         return NS(returncode=0, stdout='', stderr='')
@@ -695,7 +699,7 @@ class FakeStore:
         mounts = [{'Type': 'volume', 'Name': 'x_data', 'Destination': '/data'},
                   {'Type': 'volume', 'Name': 'x_db', 'Destination': '/data/db'},
                   {'Type': 'volume', 'Name': 'x_configdb', 'Destination': '/data/configdb'}] if self.mounts else []
-        return {'Image': self.image, 'State': {'Running': True}, 'HostConfig': {},
+        return {'Image': self.image, 'State': {'Running': True}, 'HostConfig': dict(self.host),
                 'Config': {'Image': hits[-1], 'Env': [], 'Healthcheck': {'Test': ['CMD', 'x']}}, 'Mounts': mounts}
 
     def wait_healthy(self, name, image, seconds):
@@ -704,10 +708,11 @@ class FakeStore:
 
 class StoreSwap(unittest.TestCase):
     def swap(self, kind='redis', compose_text=REDIS_COMPOSE, old_ref='redis:7.2', new_ref='redis:7.2.17@' + DIGEST,
-             target=None, force_rollback=False, after=None, **fake_options):
+             target=None, force_rollback=False, after=None, limits=None, **fake_options):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         fake = FakeStore(folder.name, compose_text, old_ref, **fake_options)
+        fake.host = dict(limits or {})
         policy = Path(folder.name, 'policy.json')
         policy.write_text(json.dumps({'policies': [{'selector': {'name': 'cache-x'}, 'expected': {'imageId': 'sha256:old'}}]}))
         target = dict({'name': 'app-cache', 'kind': kind, 'container': 'cache-x', 'compose': str(fake.compose),
@@ -777,6 +782,18 @@ class StoreSwap(unittest.TestCase):
             self.assertIsNone(result.rollback_problem)
             self.assertEqual((fake.image, self.pin(policy)), ('sha256:old', 'sha256:old'))
             self.assertIn(['docker', 'tag', 'sha256:old', 'redis:7.2'], fake.calls)
+
+    def test_limits_set_outside_the_compose_file_survive_the_recreate_and_the_rollback(self):
+        # Found live: a Redis limited with `docker update` came back unlimited.
+        limits = {'Memory': 268435456, 'MemorySwap': 536870912, 'NanoCpus': 500000000, 'PidsLimit': 128}
+        update = ['docker', 'update', '--memory', '268435456', '--memory-swap', '536870912', '--cpus', '0.5',
+                  '--pids-limit', '128', 'cache-x']
+        fake, _, result, _ = self.swap(limits=limits)
+        self.assertEqual((result['to'], fake.host, fake.calls.count(update)), ('redis:7.2.17@' + DIGEST, limits, 1))
+        fake, _, result, _ = self.swap(limits=limits, force_rollback=True)
+        self.assertEqual((fake.host, fake.calls.count(update)), (limits, 2))
+        fake, _, _, _ = self.swap()
+        self.assertFalse([c for c in fake.calls if c[:2] == ['docker', 'update']], 'nothing to restore, no call')
 
     def test_a_forced_rollback_after_passing_checks_is_marked_verified(self):
         fake, policy, result, _ = self.swap(force_rollback=True)

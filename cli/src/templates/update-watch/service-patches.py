@@ -1321,6 +1321,23 @@ def wait_up(name, want_image, seconds, sleep=time.sleep):
     return bool(state['running']) and state['status'] == 'running' and state['image'] == want_image, state
 
 
+LIMITS = (('Memory', '--memory', str), ('MemorySwap', '--memory-swap', str),
+          ('NanoCpus', '--cpus', lambda value: '%g' % (value / 1e9)), ('PidsLimit', '--pids-limit', str))
+
+
+def keep_limits(container, live):
+    """Give a recreated container the limits the old one ran with. -> docker's exit code.
+
+    Limits set with `docker update` are not in the compose file, so a recreate drops them."""
+    now = (inspect(container) or {}).get('HostConfig') or {}
+    args = []
+    for key, flag, text in LIMITS:
+        want = (live.get('HostConfig') or {}).get(key)
+        if want and want > 0 and now.get(key) != want:
+            args += [flag, text(want)]
+    return run(['docker', 'update'] + args + [container]).returncode if args else 0
+
+
 def store_canaries(kind, live, old_ref, new_ref, snapshot, destination, workdir, password_env='REDIS_PASSWORD'):
     """Old image, then new image, on one copy of the stopped data. -> (old shape, new shape).
 
@@ -1425,7 +1442,7 @@ def patch_store(target, new_ref, force_rollback, log):
         if (floating or (image == old_image and '@' not in old_ref)) and run(['docker', 'tag', image, old_ref]).returncode:
             return 1
         return run(base + ['up', '-d', '--no-deps', '--force-recreate', service], timeout=300,
-                   cwd=str(compose.parent)).returncode
+                   cwd=str(compose.parent)).returncode or keep_limits(container, live)
 
     def verify(want_image):
         ok, state = wait_up(container, want_image, 180)
@@ -1467,7 +1484,7 @@ def patch_store(target, new_ref, force_rollback, log):
     policy_before, pinned = policy_pin(container, new_image)
     try:
         write_atomic(compose, new_text)
-        problem = 'compose up failed' if up(new_image) else None
+        problem = 'recreate failed' if up(new_image) else None
         problem = problem or verify(new_image)
     except Exception as error:  # whatever broke, put the old image back on the same data
         problem = 'crashed during the swap: %s' % error
@@ -1480,7 +1497,7 @@ def patch_store(target, new_ref, force_rollback, log):
     write_atomic(compose, old_text)
     if pinned:
         write_policy(policy_before)
-    rollback_problem = ('compose up failed' if up(old_image) else None) or verify(old_image)
+    rollback_problem = ('recreate failed' if up(old_image) else None) or verify(old_image)
     raise RolledBack(reason, rollback_problem, verified=problem is None)
 
 
