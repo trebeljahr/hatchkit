@@ -94,7 +94,7 @@
     "services": [
       {"uuid": "<service-uuid>", "app": "uptime-kuma", "container": "uptime-kuma-<service-uuid>", "kind": "kuma"},
       {"uuid": "<service-uuid>", "app": "postgres", "container": "postgres-<service-uuid>", "kind": "postgres", "part": "database"},
-      {"uuid": "<service-uuid>", "app": "valkey", "container": "valkey-<service-uuid>", "kind": "valkey", "part": "database"}
+      {"uuid": "<service-uuid>", "app": "valkey", "container": "valkey-<service-uuid>", "kind": "valkey"}
     ],
     "standalonePostgres": ["<database-uuid>"],
     "standaloneRedis": ["<redis-uuid>"],

@@ -382,8 +382,9 @@ locally instead, and `sync-coolify` (run on the host that runs Coolify) follows
 them: when a host file differs from Coolify's copy by exactly the image line and
 the container runs that image, it updates the copy and its change hashes (for a
 service also the raw compose and `service_applications.image`, or
-`service_databases.image` for an entry with `"part": "database"`; a Valkey or
-Redis inside a service is such a part). A standalone database
+`service_databases.image` for an entry with `"part": "database"`. Coolify
+lists a Valkey inside a service as an application, so its entry has no `part`;
+a wrong part is refused with "No query results"). A standalone database
 (`standalonePostgres`, `standaloneRedis`, `standaloneMongo`: lists of UUIDs)
 has no stored compose: Coolify writes it from the model's `image` field at
 start, so that field follows the running image. In the proxy compose both the
