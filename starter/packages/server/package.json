@@ -39,12 +39,12 @@
     "@aws-sdk/client-sesv2": "3.1048.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.6",
+    "@biomejs/biome": "^2.6.9",
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.0",
     "@types/express-serve-static-core": "^5.1.1",
     "@types/morgan": "^1.9.9",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@types/qs": "^6.15.0",
     "@types/ws": "^8.5.13",
     "tsx": "^4.22.0",
