@@ -166,8 +166,8 @@ export default function PrivacyPage() {
         <p>
           The script sends the page address and the referrer in full, including the part after{" "}
           <code>?</code> and the part after <code>#</code>. On this site the part after{" "}
-          <code>#</code> names the heading you jumped to. Each jump to another heading counts as a
-          page view.
+          <code>#</code> names the heading you jumped to. Each page you open counts as a page view.
+          A jump to another heading on the same page does not.
         </p>
         <p>
           Legal basis: Art. 6 (1) (f) GDPR (legitimate interest in knowing which pages people read).
