@@ -93,7 +93,11 @@ WORKDIR /app
 # probe can never pass: every deploy would be rolled back and the old
 # container kept. With it, a deploy is a rolling update — the old
 # container serves until this one is healthy.
+#
+# `apt-get upgrade` takes today's Debian security fixes on every build,
+# before the node base image is republished with them.
 RUN apt-get update \
+  && apt-get upgrade -y \
   && apt-get install -y --no-install-recommends curl \
   && rm -rf /var/lib/apt/lists/*
 
