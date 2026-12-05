@@ -50,16 +50,51 @@
  *      app that has already run keeps the old list until it redeploys,
  *      and every caller either redeploys or says so.
  *
- * Domain-independent by construction: nothing here reads the project
- * domain, so `hatchkit rename-domain` has nothing to add or strip.
+ * ---------------------------------------------------------------------
+ * Alias hostnames (manifest `aliases[]`)
+ * ---------------------------------------------------------------------
+ *
+ * The same list also has to name every extra hostname the web client is
+ * served from. `sync` puts the manifest's aliases on the CLIENT's routing
+ * only; the `/api` route (single-origin) and `api.<domain>` (split) stay
+ * on the primary domain, and the client bundle has the primary API URL
+ * baked in at build time. So a page loaded from an alias calls the API
+ * cross-origin with credentials, and the server — which trusts
+ * FRONTEND_URL plus TRUSTED_ORIGINS for both CORS and better-auth —
+ * fails the preflight and answers auth POSTs with 403 INVALID_ORIGIN.
+ * Even where the alias reaches the API on its own host (a client on
+ * Workers routes), better-auth still compares `Origin` to the list.
+ *
+ * {@link aliasTrustedOrigins} gives `https://<alias>` per alias, and the
+ * merge treats them exactly like the native origins (rules 2–6). Which
+ * projects get them:
+ *
+ *   · `fullstack` / `split` surfaces, either topology, either runtime,
+ *     client on Coolify or on Workers  → every alias.
+ *   · `static`  → nothing: no server to trust anything.
+ *   · `backend` → nothing: the aliases route to the API itself and no
+ *     page is served from them.
+ *
+ * The primary domain is never added: the server already trusts it
+ * through FRONTEND_URL.
+ *
+ * Domains and this list: the NATIVE origins never contain the project
+ * domain. The alias origins do, and rule 2 still holds for them — an
+ * alias taken out of the manifest, or a domain moved by
+ * `hatchkit rename-domain`, leaves its old `https://<host>` entry in the
+ * live value until someone removes it by hand. `rename-domain` itself
+ * never talks to Coolify's TRUSTED_ORIGINS; it rewrites local files, and
+ * the `sync` that follows it (the one `migrate-domain` runs at cutover
+ * included) appends whatever aliases the manifest then names.
  */
 
 import chalk from "chalk";
 import { getCoolifyConfig } from "../config.js";
-import type { ProjectManifest } from "../scaffold/manifest.js";
+import { manifestHostnames, type ProjectManifest } from "../scaffold/manifest.js";
 import {
   malformedOrigins,
   mergeTrustedOrigins,
+  NATIVE_CLIENT_FEATURES,
   nativeClientOrigins,
   parseOriginList,
 } from "../scaffold/native-origins.js";
@@ -85,6 +120,42 @@ export function serverAppsOf<T extends { role: RoutedApp["role"] }>(
   if (surfaces === "static") return [];
   // `app` is the one image app of a backend-only project — the server.
   return apps.filter((a) => a.role === "server" || a.role === "compose" || a.role === "app");
+}
+
+/** `https://<alias>` for every manifest alias a web page is served
+ *  from, in manifest order — what the server has to trust besides
+ *  FRONTEND_URL. Empty for a project with no aliases, no server
+ *  (`static`) or no web client (`backend`); the module header has the
+ *  reasoning. Under `split`, `api.<domain>` is the server's own host and
+ *  never a page origin, so it is left out even if listed as an alias.
+ *  Pure. */
+export function aliasTrustedOrigins(
+  manifest: Pick<ProjectManifest, "domain" | "aliases" | "surfaces" | "topology">,
+): string[] {
+  if (manifest.surfaces === "static" || manifest.surfaces === "backend") return [];
+  const [primary, ...aliases] = manifestHostnames(manifest);
+  return aliases
+    .filter((host) => !(manifest.topology === "split" && host === `api.${primary}`))
+    .map((host) => `https://${host}`);
+}
+
+/** Every origin a native shell can have, whatever the features. */
+const ALL_NATIVE_ORIGINS: readonly string[] = nativeClientOrigins(NATIVE_CLIENT_FEATURES);
+
+/** What a set of origins is, in the words the output uses. */
+function describeOrigins(origins: readonly string[]): {
+  /** "the native clients" / "the alias hostnames" / both. */
+  subject: string;
+  /** "native origin(s)" / "alias origin(s)" / "origin(s)". */
+  noun: string;
+} {
+  const native = origins.some((o) => ALL_NATIVE_ORIGINS.includes(o));
+  const alias = origins.some((o) => !ALL_NATIVE_ORIGINS.includes(o));
+  if (native && alias) {
+    return { subject: "the native clients and the alias hostnames", noun: "origin(s)" };
+  }
+  if (alias) return { subject: "the alias hostnames", noun: "alias origin(s)" };
+  return { subject: "the native clients", noun: "native origin(s)" };
 }
 
 export type NativeOriginsStatus =
@@ -123,6 +194,9 @@ export interface EnsureNativeOriginsArgs {
   api: CoolifyApi;
   app: { uuid: string; name: string };
   features: readonly string[];
+  /** `https://<alias>` origins from {@link aliasTrustedOrigins}, merged
+   *  after the native ones. */
+  aliasOrigins?: readonly string[];
   dryRun?: boolean;
   /** Skip the confirmation prompt. */
   yes?: boolean;
@@ -140,7 +214,8 @@ export interface EnsureNativeOriginsArgs {
   log?: (line: string) => void;
 }
 
-/** Merge the project's native origins into TRUSTED_ORIGINS on ONE server
+/** Merge the project's native origins, and its alias origins when
+ *  given, into TRUSTED_ORIGINS on ONE server
  *  app, following every rule in the module header. Never throws: the
  *  outcome carries the failure so a caller can keep going. */
 export async function ensureNativeTrustedOrigins(
@@ -148,7 +223,7 @@ export async function ensureNativeTrustedOrigins(
 ): Promise<NativeOriginsOutcome> {
   const { api, app } = args;
   const log = args.json ? () => {} : (args.log ?? ((line: string) => console.log(line)));
-  const wanted = nativeClientOrigins(args.features);
+  const wanted = wantedOrigins(args.features, args.aliasOrigins);
   const outcome = (
     status: NativeOriginsStatus,
     extra: Partial<NativeOriginsOutcome> = {},
@@ -201,7 +276,7 @@ export async function ensureNativeTrustedOrigins(
   if (!merge.changed) {
     log(
       chalk.green(
-        `    ✓ ${TRUSTED_ORIGINS_KEY} on "${app.name}" already trusts the native clients`,
+        `    ✓ ${TRUSTED_ORIGINS_KEY} on "${app.name}" already trusts ${describeOrigins(wanted).subject}`,
       ),
     );
     renderMalformed(log, malformed);
@@ -231,7 +306,7 @@ export async function ensureNativeTrustedOrigins(
     }
     const ask = args.confirm ?? defaultConfirm;
     const ok = await ask(
-      `Trust ${merge.added.length} native origin(s) in production ${TRUSTED_ORIGINS_KEY} on "${app.name}"?`,
+      `Trust ${merge.added.length} ${describeOrigins(merge.added).noun} in production ${TRUSTED_ORIGINS_KEY} on "${app.name}"?`,
     );
     if (!ok) {
       log(chalk.dim(`    Skipped. ${TRUSTED_ORIGINS_KEY} on "${app.name}" left as it was.`));
@@ -287,11 +362,14 @@ export async function ensureNativeTrustedOrigins(
  *  The one entry point `create`, `adopt`, `update` and `sync` share, so
  *  "which app" and "what happens after the write" can't differ between
  *  them. Returns `[]` without touching Coolify when the project has no
- *  native client. */
+ *  native client and no alias origin was passed. */
 export async function pushNativeOriginsToServerApps(args: {
   api: CoolifyApi;
   apps: ReadonlyArray<{ uuid: string; name: string; role: RoutedApp["role"]; created?: boolean }>;
   features: readonly string[];
+  /** From {@link aliasTrustedOrigins}. Only `sync` and `update` pass it:
+   *  `create` and `adopt` deploy a manifest that has no aliases yet. */
+  aliasOrigins?: readonly string[];
   surfaces?: string;
   dryRun?: boolean;
   yes?: boolean;
@@ -302,11 +380,19 @@ export async function pushNativeOriginsToServerApps(args: {
   interactive?: boolean;
   log?: (line: string) => void;
 }): Promise<NativeOriginsOutcome[]> {
-  if (nativeClientOrigins(args.features).length === 0) return [];
+  const native = nativeClientOrigins(args.features);
+  const wanted = wantedOrigins(args.features, args.aliasOrigins);
+  if (wanted.length === 0) return [];
   const targets = serverAppsOf(args.apps, args.surfaces);
   const log = args.json ? () => {} : (args.log ?? ((line: string) => console.log(line)));
   if (targets.length === 0) return [];
-  log(chalk.bold(`\n  Native client origins (${TRUSTED_ORIGINS_KEY})`));
+  const title =
+    wanted.length === native.length
+      ? "Native client origins"
+      : native.length === 0
+        ? "Alias hostname origins"
+        : "Native client and alias hostname origins";
+  log(chalk.bold(`\n  ${title} (${TRUSTED_ORIGINS_KEY})`));
   const outcomes: NativeOriginsOutcome[] = [];
   for (const app of targets) {
     outcomes.push(
@@ -314,6 +400,7 @@ export async function pushNativeOriginsToServerApps(args: {
         api: args.api,
         app,
         features: args.features,
+        aliasOrigins: args.aliasOrigins,
         dryRun: args.dryRun,
         yes: args.yes,
         json: args.json,
@@ -374,6 +461,7 @@ export async function pushNativeOriginsForProject(args: {
     api,
     apps,
     features: manifest.features,
+    aliasOrigins: aliasTrustedOrigins(manifest),
     surfaces: manifest.surfaces,
     dryRun: args.dryRun,
     yes: args.yes,
@@ -433,9 +521,17 @@ export async function findServerAppsForProject(args: {
 export function redeployNotice(outcomes: readonly NativeOriginsOutcome[]): string[] {
   const stale = outcomes.filter((o) => o.status === "updated" && o.needsRedeploy);
   if (stale.length === 0) return [];
+  const { noun } = describeOrigins(stale.flatMap((o) => o.added));
+  // Wording kept byte-for-byte for the native-only case.
+  const who =
+    noun === "native origin(s)"
+      ? "Native sign-in keeps"
+      : noun === "alias origin(s)"
+        ? "Requests from the alias hostnames keep"
+        : "Native sign-in and requests from the alias hostnames keep";
   return [
     `\n  ⚠ ${stale.map((o) => `"${o.app}"`).join(", ")}: ${TRUSTED_ORIGINS_KEY} changed, but the running server`,
-    "    read its trusted origins at boot and still has the OLD list. Native sign-in keeps",
+    `    read its trusted origins at boot and still has the OLD list. ${who}`,
     "    failing with 403 INVALID_ORIGIN until it redeploys: `hatchkit sync --deploy`, or",
     "    Redeploy in the Coolify dashboard.",
   ];
@@ -465,6 +561,17 @@ export async function mergePushedTrustedOrigins(
 // Internals
 // ---------------------------------------------------------------------------
 
+/** Native origins first (their own stable order), then the alias
+ *  origins not already among them. */
+function wantedOrigins(
+  features: readonly string[],
+  aliasOrigins: readonly string[] | undefined,
+): string[] {
+  const out = nativeClientOrigins(features);
+  for (const origin of aliasOrigins ?? []) if (!out.includes(origin)) out.push(origin);
+  return out;
+}
+
 type EnvRead = { kind: "absent" } | { kind: "hidden" } | { kind: "value"; value: string };
 
 /** The PRODUCTION TRUSTED_ORIGINS row. GET /envs mixes preview rows into
@@ -483,6 +590,12 @@ export function securityNote(added: readonly string[]): string[] {
     "Security trade: a trusted origin passes better-auth's origin check for ANY page served",
     "from it, not only your app's shell.",
   ];
+  if (added.some((o) => !ALL_NATIVE_ORIGINS.includes(o))) {
+    lines.push(
+      "An alias hostname is trusted for as long as it stays in the list: taking it out of",
+      "`aliases` later does not remove it here. Remove it by hand if the host changes owner.",
+    );
+  }
   if (added.includes("https://localhost")) {
     lines.push(
       "Trusting https://localhost in production means a page served from https://localhost on a",

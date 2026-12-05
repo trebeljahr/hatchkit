@@ -6453,7 +6453,8 @@ function printHelp(topic?: HelpTopic): void {
                    Coolify can reach) — not for pushing past a finding.
     --yes, -y      Accept the TRUSTED_ORIGINS diff below without a prompt.
     --no-native-origins
-                   Skip the native-client origins pass.
+                   Skip the TRUSTED_ORIGINS pass (native-client and
+                   alias-hostname origins).
     --no-traefik-drain
                    Turn Traefik's drain check off: Coolify's own labels
                    back, Docker's health check fast again (see below).
@@ -6475,6 +6476,14 @@ function printHelp(topic?: HelpTopic): void {
     entries keep their order, nothing is removed, the diff is confirmed
     first and read back after. The server reads the list at boot, so pair
     it with ${chalk.cyan("--deploy")} (or redeploy by hand).
+
+  ${chalk.bold("Alias hostnames (aliases[] in .hatchkit.json):")}
+    Aliases go on the client's routing only; the API stays on the primary
+    domain, so a page loaded from an alias calls it from another origin.
+    Sync merges ${chalk.dim("https://<alias>")} for each alias into ${chalk.dim("TRUSTED_ORIGINS")} on the
+    server app, by the same rules. Projects with a web client and a
+    server only (not static, not backend-only). An alias taken out of
+    the manifest is never removed from the list; do that by hand.
     --json         Emit ${chalk.dim("{ ok, topology, apps, deployed, deployedRef, dryRun, error? }")}
                    to stdout (suppresses the human-readable rendering).
 

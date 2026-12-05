@@ -52,8 +52,9 @@
  *                  same `provisionRoutedApp` that `create` uses
  *   3. routing     PATCH domain / ports_exposes / stripprefix
  *   4. env         push the resolved production env (see below)
- *   5. origins     merge the native clients' origins into TRUSTED_ORIGINS
- *                  on the server app (deploy/trusted-origins.ts)
+ *   5. origins     merge the native clients' origins and `https://<alias>`
+ *                  for each manifest alias into TRUSTED_ORIGINS on the
+ *                  server app (deploy/trusted-origins.ts)
  *   6. dns         upsert an A record per hostname the topology needs
  *   7. secrets     push the paired GitHub Actions deploy secrets
  *
@@ -177,6 +178,7 @@ import {
   withTraefikDrain,
 } from "./traefik-drain.js";
 import {
+  aliasTrustedOrigins,
   type NativeOriginsOutcome,
   pushNativeOriginsToServerApps,
   redeployNotice,
@@ -233,9 +235,10 @@ export interface SyncOptions {
    *  has the full story). `--no-preflight` proceeds anyway. */
   preflight?: boolean;
   /** Merge the native clients' origins (mobile / desktop
-   *  features) into TRUSTED_ORIGINS on the server app. Default ON; a
-   *  no-op for projects without a native client. `--no-native-origins`
-   *  skips it. */
+   *  features) and the alias hostnames' origins (manifest `aliases[]`)
+   *  into TRUSTED_ORIGINS on the server app. Default ON; a no-op for
+   *  projects with neither. `--no-native-origins` skips the whole pass —
+   *  the flag is older than the alias origins and kept its name. */
   nativeOrigins?: boolean;
   /** Accept the TRUSTED_ORIGINS diff without a prompt. Without it the
    *  diff is confirmed interactively, and left unwritten when there is
@@ -401,7 +404,8 @@ export interface SyncResult {
    *  no matter what the rest of the passes reported. */
   routingFailed: string[];
   /** TRUSTED_ORIGINS outcome per server app. Empty when the project has
-   *  no native client or `--no-native-origins` was given. */
+   *  no native client and no alias origin, or `--no-native-origins` was
+   *  given. */
   nativeOrigins: NativeOriginsOutcome[];
   /** When dryRun, no PATCH was made even if `changed` was true. */
   dryRun: boolean;
@@ -994,12 +998,19 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
     }
   }
 
-  // ── Pass 4: native-client origins. A Capacitor / Electron
+  // ── Pass 4: trusted origins. A Capacitor / Electron
   //    shell loads the client from its own document origin, and
   //    better-auth answers 403 INVALID_ORIGIN for any origin not in
-  //    TRUSTED_ORIGINS. Runs after the env pass so it merges into what
+  //    TRUSTED_ORIGINS. A page served from an alias hostname is in the
+  //    same place: routing puts aliases on the client only, so its API
+  //    calls arrive with an origin the server was never told about.
+  //    Runs after the env pass so it merges into what
   //    that pass just wrote. Server app only, chosen by routing role.
-  if (opts.nativeOrigins !== false && hasNativeClient(manifest.features)) {
+  const aliasOrigins = aliasTrustedOrigins({ ...manifest, topology: inference.topology });
+  if (
+    opts.nativeOrigins !== false &&
+    (hasNativeClient(manifest.features) || aliasOrigins.length > 0)
+  ) {
     const serverCandidates = routedApps
       .map((routed) => {
         const found = locations.get(routed.appName);
@@ -1012,6 +1023,7 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
       api,
       apps: serverCandidates,
       features: manifest.features,
+      aliasOrigins,
       surfaces: manifest.surfaces,
       dryRun: opts.dryRun,
       yes: opts.yes,
@@ -1024,7 +1036,8 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
         errors.push(`${TRUSTED_ORIGINS_KEY} ${o.app}: ${o.detail ?? o.status}`);
       } else if (o.status === "needs-confirmation") {
         // Unattended run, nothing written. A script must not read this
-        // as a converged project: native sign-in is still broken.
+        // as a converged project: sign-in from those origins is still
+        // broken.
         errors.push(
           `${TRUSTED_ORIGINS_KEY} ${o.app}: missing ${o.added.join(", ")} — not written without confirmation; re-run with --yes to accept the diff`,
         );
@@ -1279,8 +1292,8 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
         );
       }
     }
-    // An "in sync" headline above must not read as "native sign-in works"
-    // when the origins it needs were left unwritten.
+    // An "in sync" headline above must not read as "sign-in works
+    // everywhere" when the origins it needs were left unwritten.
     const pendingOrigins = nativeOrigins.filter(
       (o) => o.status === "declined" || o.status === "needs-confirmation",
     );
@@ -1288,7 +1301,7 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
       console.log(
         chalk.yellow(
           `\n  ⚠ ${TRUSTED_ORIGINS_KEY} NOT updated on ${pendingOrigins.map((o) => `"${o.app}"`).join(", ")} — ` +
-            "native clients still get 403 INVALID_ORIGIN on sign-in.",
+            `sign-in from ${[...new Set(pendingOrigins.flatMap((o) => o.added))].join(", ")} still gets 403 INVALID_ORIGIN.`,
         ),
       );
     }

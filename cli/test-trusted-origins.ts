@@ -20,6 +20,10 @@
  *   5. No write without confirmation, and a redeploy is owed on an app
  *      that has already booted.
  *   6. Domain-independent: rename-domain neither adds nor strips them.
+ *   7. Alias hostnames (manifest `aliases[]`) are trusted the same way:
+ *      `https://<alias>` on the server app for a project with a web
+ *      client and a server, nothing for static or backend-only, and a
+ *      project without aliases behaves exactly as before.
  *
  * No test touches a real Coolify: `fetch` is replaced by a stateful fake.
  *
@@ -43,6 +47,7 @@ const {
 } = await import("./src/scaffold/native-origins.js");
 const {
   TRUSTED_ORIGINS_KEY,
+  aliasTrustedOrigins,
   ensureNativeTrustedOrigins,
   mergePushedTrustedOrigins,
   pushNativeOriginsToServerApps,
@@ -165,7 +170,10 @@ const COMBOS: Array<[string[], string[]]> = [
   ],
   // An unknown feature contributes no origins, which is what makes a
   // manifest that still lists a removed wrapper harmless on read.
-  [["mobile", "desktop-tauri"], ["capacitor://localhost", "https://localhost"]],
+  [
+    ["mobile", "desktop-tauri"],
+    ["capacitor://localhost", "https://localhost"],
+  ],
 ];
 for (const [features, expected] of COMBOS) {
   await check(`[${features.join(", ") || "none"}] → ${expected.join(", ") || "(none)"}`, () => {
@@ -519,6 +527,245 @@ await check("no native feature → Coolify is not called at all", async () => {
   );
   assert.deepEqual(outcomes, []);
   assert.equal(fake.calls.length, 0);
+});
+
+console.log("\nalias hostnames (manifest aliases[]):");
+
+await check("aliasTrustedOrigins: https://<alias> per alias, primary never included", () => {
+  assert.deepEqual(
+    aliasTrustedOrigins({
+      domain: "app.example.dev",
+      aliases: ["https://App.Example.org/", "app.example.dev", "www.example.org"],
+      surfaces: "fullstack",
+      topology: "single-origin",
+    }),
+    ["https://app.example.org", "https://www.example.org"],
+  );
+});
+
+await check("aliasTrustedOrigins: nothing without aliases, for static, or for backend", () => {
+  assert.deepEqual(aliasTrustedOrigins({ domain: "app.example.dev", surfaces: "fullstack" }), []);
+  assert.deepEqual(
+    aliasTrustedOrigins({ domain: "app.example.dev", aliases: [], surfaces: "split" }),
+    [],
+  );
+  for (const surfaces of ["static", "backend"] as const) {
+    assert.deepEqual(
+      aliasTrustedOrigins({ domain: "app.example.dev", aliases: ["app.example.org"], surfaces }),
+      [],
+    );
+  }
+});
+
+await check("aliasTrustedOrigins: split covers aliases but not api.<domain>", () => {
+  assert.deepEqual(
+    aliasTrustedOrigins({
+      domain: "app.example.dev",
+      aliases: ["api.app.example.dev", "app.example.org"],
+      surfaces: "split",
+      topology: "split",
+    }),
+    ["https://app.example.org"],
+  );
+});
+
+await check("alias present → origin appended, hand-added entries keep their order", async () => {
+  const fake = fakeCoolify([
+    {
+      key: TRUSTED_ORIGINS_KEY,
+      value: "chrome-extension://abcdefghijklmnop,https://staging.example.dev",
+      is_preview: false,
+    },
+  ]);
+  const lines: string[] = [];
+  const outcomes = await withFake(fake, (api) =>
+    pushNativeOriginsToServerApps({
+      api,
+      apps: [
+        { uuid: "client-uuid", name: "app-client", role: "client" },
+        { uuid: "server-uuid", name: "app-server", role: "server" },
+      ],
+      features: [],
+      aliasOrigins: ["https://app.example.org"],
+      surfaces: "fullstack",
+      yes: true,
+      log: (l) => lines.push(l),
+    }),
+  );
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].app, "app-server");
+  assert.equal(outcomes[0].status, "updated");
+  assert.deepEqual(outcomes[0].added, ["https://app.example.org"]);
+  assert.equal(outcomes[0].needsRedeploy, true);
+  assert.equal(
+    fake.rows[0].value,
+    "chrome-extension://abcdefghijklmnop,https://staging.example.dev,https://app.example.org",
+  );
+  assert.ok(fake.calls.every((c) => !c.path.includes("client-uuid")));
+  const text = lines.join("\n");
+  assert.match(text, /Alias hostname origins/);
+  assert.match(text, /read back from Coolify/);
+  assert.match(text, /Requests from the alias hostnames keep/);
+});
+
+await check("alias already trusted → nothing written", async () => {
+  const fake = fakeCoolify([
+    {
+      key: TRUSTED_ORIGINS_KEY,
+      value: "https://app.example.org,https://other.example.dev",
+      is_preview: false,
+    },
+  ]);
+  const outcomes = await withFake(fake, (api) =>
+    pushNativeOriginsToServerApps({
+      api,
+      apps: [{ uuid: "u", name: "app", role: "compose" }],
+      features: [],
+      aliasOrigins: ["https://app.example.org"],
+      surfaces: "fullstack",
+      log: silent,
+    }),
+  );
+  assert.equal(outcomes[0].status, "in-sync");
+  assert.equal(writes(fake.calls), 0);
+  assert.equal(fake.rows[0].value, "https://app.example.org,https://other.example.dev");
+});
+
+await check("native + alias: native origins first, then the aliases, one write", async () => {
+  const fake = fakeCoolify([
+    { key: TRUSTED_ORIGINS_KEY, value: "capacitor://localhost", is_preview: false },
+  ]);
+  const asked: string[] = [];
+  const outcomes = await withFake(fake, (api) =>
+    pushNativeOriginsToServerApps({
+      api,
+      apps: [{ uuid: "u", name: "app", role: "compose" }],
+      features: ["mobile"],
+      aliasOrigins: ["https://app.example.org", "https://www.example.org"],
+      surfaces: "fullstack",
+      interactive: true,
+      confirm: async (m) => {
+        asked.push(m);
+        return true;
+      },
+      log: silent,
+    }),
+  );
+  assert.equal(
+    fake.rows[0].value,
+    "capacitor://localhost,https://localhost,https://app.example.org,https://www.example.org",
+  );
+  assert.deepEqual(outcomes[0].added, [
+    "https://localhost",
+    "https://app.example.org",
+    "https://www.example.org",
+  ]);
+  assert.match(asked[0], /Trust 3 origin\(s\)/);
+});
+
+await check(
+  "alias diff: --dry-run stops after it; no terminal and no --yes writes nothing",
+  async () => {
+    for (const [extra, status] of [
+      [{ dryRun: true }, "would-update"],
+      [{ interactive: false }, "needs-confirmation"],
+    ] as const) {
+      const fake = fakeCoolify([]);
+      const outcomes = await withFake(fake, (api) =>
+        pushNativeOriginsToServerApps({
+          api,
+          apps: [{ uuid: "u", name: "app", role: "compose" }],
+          features: [],
+          aliasOrigins: ["https://app.example.org"],
+          surfaces: "fullstack",
+          log: silent,
+          ...extra,
+        }),
+      );
+      assert.equal(outcomes[0].status, status);
+      assert.deepEqual(outcomes[0].added, ["https://app.example.org"]);
+      assert.equal(writes(fake.calls), 0);
+    }
+  },
+);
+
+await check("no aliases → same calls, same value and same output as before", async () => {
+  const run = async (aliasOrigins: string[] | undefined) => {
+    const fake = fakeCoolify([
+      { key: TRUSTED_ORIGINS_KEY, value: "https://hand.example.dev", is_preview: false },
+    ]);
+    const lines: string[] = [];
+    const outcomes = await withFake(fake, (api) =>
+      pushNativeOriginsToServerApps({
+        api,
+        apps: [{ uuid: "u", name: "app", role: "compose" }],
+        features: ["mobile", "desktop"],
+        ...(aliasOrigins ? { aliasOrigins } : {}),
+        surfaces: "fullstack",
+        yes: true,
+        log: (l) => lines.push(l),
+      }),
+    );
+    return { outcomes, lines, calls: fake.calls, value: fake.rows[0].value };
+  };
+  const base = await run(undefined);
+  assert.deepEqual(await run([]), base);
+  assert.equal(
+    base.value,
+    "https://hand.example.dev,capacitor://localhost,https://localhost,app://-",
+  );
+  const text = base.lines.join("\n");
+  assert.match(text, /Native client origins \(TRUSTED_ORIGINS\)/);
+  assert.match(text, /Native sign-in keeps/);
+  assert.ok(!/alias/i.test(text));
+});
+
+await check("no native feature and no aliases → Coolify is not called at all", async () => {
+  const fake = fakeCoolify([]);
+  const outcomes = await withFake(fake, (api) =>
+    pushNativeOriginsToServerApps({
+      api,
+      apps: [{ uuid: "u", name: "app", role: "compose" }],
+      features: [],
+      aliasOrigins: [],
+      surfaces: "fullstack",
+      yes: true,
+      log: silent,
+    }),
+  );
+  assert.deepEqual(outcomes, []);
+  assert.equal(fake.calls.length, 0);
+});
+
+await check("static project with aliases → nothing, Coolify not called", async () => {
+  const manifest = {
+    domain: "site.example.dev",
+    aliases: ["site.example.org"],
+    surfaces: "static" as const,
+  };
+  assert.deepEqual(aliasTrustedOrigins(manifest), []);
+  // Even handed an origin by mistake, a static project has no server app.
+  const fake = fakeCoolify([]);
+  const outcomes = await withFake(fake, (api) =>
+    pushNativeOriginsToServerApps({
+      api,
+      apps: [{ uuid: "u", name: "site", role: "compose" }],
+      features: [],
+      aliasOrigins: ["https://site.example.org"],
+      surfaces: "static",
+      yes: true,
+      log: silent,
+    }),
+  );
+  assert.deepEqual(outcomes, []);
+  assert.equal(fake.calls.length, 0);
+});
+
+await check("sync passes the manifest's alias origins to the origins pass", () => {
+  const text = readFileSync(join(import.meta.dirname, "src/deploy/sync.ts"), "utf-8");
+  assert.match(text, /const aliasOrigins = aliasTrustedOrigins\(/);
+  assert.match(text, /hasNativeClient\(manifest\.features\) \|\| aliasOrigins\.length > 0/);
+  assert.match(text, /features: manifest\.features,\n\s+aliasOrigins,/);
 });
 
 console.log("\nsync env pass — .env.production TRUSTED_ORIGINS:");

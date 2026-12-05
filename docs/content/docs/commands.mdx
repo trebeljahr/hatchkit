@@ -658,6 +658,11 @@ its domains to the manifest's `domain` plus `aliases[]`. It creates no
 but that application is still a Docker Compose app, sync creates nothing and
 changes nothing on it.
 
+`aliases[]` are extra hostnames for the web client. Sync adds them to the
+client's routing only: the `/api` route (single-origin) and `api.<domain>`
+(split) stay on the primary domain. Sync also adds each alias to the server's
+`TRUSTED_ORIGINS`, see [Alias hostnames and `TRUSTED_ORIGINS`](#alias-hostnames-and-trusted_origins).
+
 | Flag | Effect |
 |---|---|
 | `--dir <path>` | Project root (defaults to cwd). |
@@ -666,7 +671,7 @@ changes nothing on it.
 | `--force` | Push through a Coolify domain-conflict (409). |
 | `--no-preflight` | Skip the deployed-ref check. For a repo git can't answer for (a shallow clone, a remote only Coolify can reach) — not for pushing past a finding. |
 | `--yes`, `-y` | Accept the `TRUSTED_ORIGINS` diff without a prompt. |
-| `--no-native-origins` | Skip the native-client origins pass. |
+| `--no-native-origins` | Skip the `TRUSTED_ORIGINS` pass (native-client and alias-hostname origins). |
 | `--json` | Machine-readable output. |
 
 ### Native clients and `TRUSTED_ORIGINS`
@@ -702,6 +707,38 @@ on Android needs that origin.
 Do not test this with a bare curl. better-auth only enforces the origin check on
 a cookieless sign-in when the request carries `Sec-Fetch-*` headers. The deploy
 workflow's "Verify native clients can sign in" step sends them.
+
+### Alias hostnames and `TRUSTED_ORIGINS`
+
+The client bundle has the primary domain's API URL built in. A page loaded from
+an alias hostname therefore calls the API from another origin. The server
+allows only `FRONTEND_URL` plus `TRUSTED_ORIGINS`, for CORS and for better-auth.
+Without the alias in that list, the browser blocks the API calls and sign-in
+gets `403 INVALID_ORIGIN`.
+
+`hatchkit sync` merges `https://<alias>` for each entry of `aliases[]` into
+`TRUSTED_ORIGINS` on the **server** Coolify app. The rules are the ones above:
+merge only, diff and confirmation first, read back after, redeploy to apply.
+
+| Project | Alias origins added |
+|---|---|
+| `fullstack` or `split` surfaces, single-origin or split topology, compose or image runtime, client on Coolify or on Workers | One per alias |
+| `static` | None. There is no server. |
+| `backend` | None. The aliases route to the API and serve no page. |
+
+The primary domain is not added. The server trusts it through `FRONTEND_URL`.
+Under the split topology, `api.<domain>` is not added either.
+
+Sync never removes an origin. After you take a hostname out of `aliases[]`, or
+move the project with `rename-domain` or `migrate-domain`, the old
+`https://<host>` entry stays in `TRUSTED_ORIGINS`. Remove it in the Coolify
+dashboard when the hostname no longer serves your app. `rename-domain` does not
+write to Coolify; the `sync` after it (which `migrate-domain` runs at cutover)
+adds the aliases the manifest then lists.
+
+`hatchkit create` and `adopt` do not add alias origins, because a new manifest
+has no aliases. `hatchkit doctor` does not check for a missing alias origin;
+`hatchkit sync --dry-run` shows the diff.
 
 See [Deployment topology](/docs/topology) for what the two topologies route,
 and for repairing a project deployed before 0.2.19.
