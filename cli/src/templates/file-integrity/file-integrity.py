@@ -229,6 +229,7 @@ def check():
     except (OSError, ValueError):
         previous = {}
     log = WORK / ('check-' + now.strftime('%Y%m%dT%H%M%SZ') + '.log')
+    accepted = None
     if not (WORK / 'aide.db').is_file():
         code, issue = 64, 'AIDE baseline is missing; file integrity is not covered'
         log.write_text(issue + '\n')
@@ -242,7 +243,6 @@ def check():
                                     stdout=output, stderr=subprocess.STDOUT, timeout=1800)
         code = result.returncode
         issue = None if code == 0 else 'AIDE reported changes or failed; inspect the root-private check log'
-        accepted = None
         if 0 < code < 8 and candidate.is_file():
             packages, reason = explain(report_entries(log.read_text(errors='replace')))
             if packages:

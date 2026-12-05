@@ -285,6 +285,27 @@ class PackageExplainedChanges(unittest.TestCase):
             self.assertFalse((root / 'aide.db.new').exists())
             self.assertIn('a file was removed', json.loads((root / 'status.json').read_text())['issue'])
 
+    def test_missing_baseline_is_reported_as_not_covered_instead_of_crashing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            messages = []
+            fake_alerts = types.SimpleNamespace(send_email=lambda *args: messages.append(args) or 'id')
+            original = Path.read_text
+            def read(path, *args, **kwargs):
+                if str(path) == '/etc/hatchkit-backups/config.json':
+                    return json.dumps({'alerts': {}})
+                return original(path, *args, **kwargs)
+            with patch.object(integrity, 'WORK', root), patch.object(integrity, 'STATUS', root / 'status.json'), \
+                 patch.object(Path, 'read_text', read), patch.dict(sys.modules, {'alerts': fake_alerts}), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(integrity.check(), 1)
+            status = json.loads((root / 'status.json').read_text())
+            self.assertFalse(status['ok'])
+            self.assertEqual(status['exitCode'], 64)
+            self.assertIn('baseline is missing', status['issue'])
+            self.assertNotIn('autoAccepted', status)
+            self.assertEqual(len(messages), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
