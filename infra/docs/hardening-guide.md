@@ -1252,6 +1252,11 @@ Use one explicit configuration and database path. Exclude volatile Docker/contai
 
 `cli/src/templates/file-integrity/initialize-aide.py --accept-reviewed-state` runs these steps on a host. It refuses unreviewed `dpkg --verify` differences and a stale or unclean host-integrity check, proves detection on a fixture, refuses to overwrite an existing baseline, then writes the baseline and starts `hatchkit-file-integrity.service`. Its evidence goes to `/var/lib/hatchkit-security/aide-review`.
 
+Two cases need more than the defaults:
+
+- **A configuration file you changed on purpose.** The gate accepts the files Hatchkit's hardening roles edit. For any other changed or removed configuration file, review it, then record it in `/etc/hatchkit-security/reviewed-package-differences.json` (root-owned, mode `0600`): a JSON object from the path to the SHA-256 of the reviewed content, or to `"missing"` for a removed file. The gate accepts the file only at that exact content. It never accepts a changed program this way.
+- **A host without a container runtime.** The host-integrity scan reads containers, so it does not install there. The gate instead reads `/proc` and refuses while a process runs a binary that was deleted from disk. A binary under `/usr`, `/bin`, `/sbin` or `/lib` that exists again at the same path counts as replaced by an upgrade.
+
 Use the existing configured alert transport with verified TLS. Healthy runs stay quiet; failures and unexpected changes alert. Avoid a second daily cron job alongside systemd, and do not solve mail errors by handing an unprivileged checker broad credential-file access.
 
 **Recovery:** Preserve findings and the old baseline. Investigate before accepting a change. Restore the previous checker/configuration if deployment fails; do not overwrite production data or discard incident evidence to get a green result.
