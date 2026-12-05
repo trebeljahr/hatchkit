@@ -1749,14 +1749,29 @@ function hk_line($text, $prefix) {
   return count($hits) === 1 ? $hits[0] : null;
 }
 function hk_remote($server, $cmd) { return trim((string) instant_remote_process([$cmd], $server, false)); }
-function hk_swap($db, $host, $prefix) {
+// $labels: a local rebuild also moves its `io.hatchkit.security.original-image` compose label
+// (the upstream release update-watch matches advisories against). Those lines may differ too.
+function hk_swap($db, $host, $prefix, $labels = false) {
   $a = hk_line($db, $prefix); $b = hk_line($host, $prefix);
   if (!$a || !$b) return [null, 'no single image line'];
   if ($a[3] === $b[3]) return [null, 'image lines already match but files differ'];
   if (substr_count($db, $a[0]) !== 1) return [null, 'image line not unique'];
   $candidate = str_replace($a[0], $b[0], $db);
+  $pairs = [];
+  if ($labels && rtrim($candidate) !== rtrim($host)) {
+    $x = explode("\n", rtrim($candidate)); $y = explode("\n", rtrim($host));
+    $re = '/^[ \t]+-[ \t]*([\'"]?)(io\.hatchkit\.security\.original-image=[^\'"\s]+)\1[ \t]*$/';
+    if (count($x) === count($y)) {
+      foreach ($x as $i => $line) {
+        if ($line === $y[$i]) continue;
+        if (!preg_match($re, $line, $m) || !preg_match($re, $y[$i], $n)) { $pairs = []; break; }
+        $pairs[] = [$m[2], $n[2]]; $x[$i] = $y[$i];
+      }
+      if ($pairs) $candidate = implode("\n", $x);
+    }
+  }
   if (rtrim($candidate) !== rtrim($host)) return [null, 'host file differs from Coolify beyond the image line'];
-  return [[$candidate, $a[3], $b[3]], null];
+  return [[$candidate, $a[3], $b[3], $pairs], null];
 }
 $out = [];
 foreach ($args['proxies'] as $p) {
@@ -1816,14 +1831,19 @@ foreach ($args['services'] as $s) {
     if ($host === false || $host === '') { $r['status'] = 'refused'; $r['reason'] = 'cannot read the host file'; }
     elseif (rtrim($db) === rtrim($host) && $application->image === $running) { $r['status'] = 'in-sync'; $r['image'] = $running; }
     else {
-      [$swap, $why] = rtrim($db) === rtrim($host) ? [null, 'Coolify app image differs from the running image'] : hk_swap($db, $host, $s['prefix']);
+      [$swap, $why] = rtrim($db) === rtrim($host) ? [null, 'Coolify app image differs from the running image'] : hk_swap($db, $host, $s['prefix'], !empty($s['labels']));
       $raw = (string) $service->docker_compose_raw;
+      $rawLabels = $raw;
+      foreach ($swap ? $swap[3] : [] as $pair) {
+        if (substr_count($rawLabels, $pair[0]) !== 1) { $swap = null; $why = 'Coolify raw compose does not name the label ' . $pair[0]; break; }
+        $rawLabels = str_replace($pair[0], $pair[1], $rawLabels);
+      }
       if (!$swap) { $r['status'] = 'refused'; $r['reason'] = $why; }
       elseif ($running !== $swap[2]) { $r['status'] = 'refused'; $r['reason'] = 'the container does not run the host file image'; }
       elseif (!preg_match($s['pattern'], $swap[2])) { $r['status'] = 'refused'; $r['reason'] = 'unexpected image ' . $swap[2]; }
       elseif (substr_count($raw, $swap[1]) !== 1 || $application->image !== $swap[1]) { $r['status'] = 'refused'; $r['reason'] = 'Coolify raw compose or app image does not name ' . $swap[1]; }
       else {
-        $newRaw = str_replace($swap[1], $swap[2], $raw);
+        $newRaw = str_replace($swap[1], $swap[2], $rawLabels);
         Symfony\Component\Yaml\Yaml::parse($newRaw); Symfony\Component\Yaml\Yaml::parse($swap[0]);
         $r += ['from' => $swap[1], 'to' => $swap[2], 'status' => $apply ? 'updated' : 'would-update'];
         if ($apply) {
@@ -1877,6 +1897,25 @@ SYNC_STANDALONE = (('postgres', 'standalonePostgres'), ('redis', 'standaloneRedi
 
 
 SYNC_USER = 'www-data'
+LOCAL_REPO = 'localhost/hatchkit-security/'
+LOCAL_CONTAINER = re.compile(r'[a-z0-9][a-z0-9-]*')
+
+
+def sync_line(service):
+    """-> (prefix, pattern) of the one image line a service entry may move.
+
+    `kind: local` is an image rebuilt on the host for one container
+    (`localhost/hatchkit-security/<container>:<YYYYMMDD>[-suffix]`). Nothing
+    patches it automatically; the entry only lets Coolify's copy follow a
+    rebuild that already runs."""
+    kind = service.get('kind', 'kuma')
+    if kind != 'local':
+        return SYNC_PREFIXES[kind], SYNC_PATTERNS[kind]
+    container = service['container']
+    if not LOCAL_CONTAINER.fullmatch(container):
+        raise PatchError('coolifySync: %r is not a container name' % container)
+    repo = LOCAL_REPO + container
+    return repo + ':', '/^%s:\\d{8}(-[a-z0-9.-]+)?$/' % repo.replace('/', '\\/').replace('.', '\\.')
 
 
 def sync_coolify(sync, apply):
@@ -1890,7 +1929,8 @@ def sync_coolify(sync, apply):
                         for s in sync.get('proxies') or []],
             'services': [{'uuid': s['uuid'], 'app': s['app'], 'container': s['container'],
                           'part': s.get('part', 'application'),
-                          'prefix': SYNC_PREFIXES[s.get('kind', 'kuma')], 'pattern': SYNC_PATTERNS[s.get('kind', 'kuma')]}
+                          'prefix': sync_line(s)[0], 'pattern': sync_line(s)[1],
+                          'labels': s.get('kind') == 'local'}
                          for s in sync.get('services') or []],
             'standalone': [{'uuid': u, 'type': kind, 'pattern': SYNC_PATTERNS[kind], 'loose': SYNC_LOOSE[kind]}
                            for kind, key in SYNC_STANDALONE for u in sync.get(key) or []]}

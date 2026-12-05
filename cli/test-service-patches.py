@@ -351,6 +351,20 @@ class Sync(unittest.TestCase):
         # breaks every later Coolify job on that server.
         self.assertEqual(args[args.index('-u') + 1], 'www-data')
 
+    def test_only_a_local_rebuild_may_move_its_provenance_label(self):
+        calls = []
+        with patch.object(sp, 'run', lambda args, **k: calls.append(args) or NS(returncode=0, stdout='[]\n', stderr='')):
+            sp.sync_coolify({'services': [{'uuid': 'u1', 'app': 'plausible', 'container': 'plausible-u1', 'kind': 'local'},
+                                          {'uuid': 'u2', 'app': 'valkey', 'container': 'valkey-u2', 'kind': 'valkey'}]}, False)
+        sent = json.loads(next(a for a in calls[0] if a.startswith('HK_ARGS='))[len('HK_ARGS='):])['services']
+        self.assertEqual([s['labels'] for s in sent], [True, False])
+        self.assertEqual(sent[0]['prefix'], 'localhost/hatchkit-security/plausible-u1:')
+        # The PHP itself was exercised with Coolify's PHP (image+label accepted; any other
+        # changed, added or second image line refused). Here: the flag reaches hk_swap and
+        # the only extra line it admits is the provenance label.
+        self.assertIn("hk_swap($db, $host, $s['prefix'], !empty($s['labels']))", sp.SYNC_PHP)
+        self.assertEqual(sp.SYNC_PHP.count('io\\.hatchkit\\.security\\.original-image='), 1)
+
     def test_the_service_update_closure_captures_every_variable_it_reads(self):
         # PHP closures see only what `use` names; a missing one fails at apply
         # time as "Undefined variable", after the dry run passed.
@@ -975,6 +989,19 @@ class SyncNewKinds(unittest.TestCase):
         self.assertTrue(ok('valkey', 'valkey/valkey:9.0.1@' + DIGEST))
         self.assertTrue(ok('discovery', sp.DISCOVERY_REPO + ':20261125-2'))
         self.assertFalse(ok('discovery', 'hatchkit-security/docker-discovery:20261125'), 'Docker Hub namespace')
+        # A local rebuild: only this container's own repository under localhost/, dated tags.
+        prefix, pattern = sp.sync_line({'kind': 'local', 'container': 'plausible-abc123'})
+        local = lambda ref: bool(re.match(pattern.strip('/').replace('\\/', '/'), ref))
+        self.assertEqual(prefix, 'localhost/hatchkit-security/plausible-abc123:')
+        self.assertTrue(local('localhost/hatchkit-security/plausible-abc123:20261205-3.2.2'))
+        self.assertTrue(local('localhost/hatchkit-security/plausible-abc123:20261205'))
+        self.assertFalse(local('localhost/hatchkit-security/plausible-events-db-abc123:20261205'), 'another container')
+        self.assertFalse(local('hatchkit-security/plausible-abc123:20261205'), 'Docker Hub namespace')
+        self.assertFalse(local('localhost/hatchkit-security/plausible-abc123:latest'))
+        self.assertFalse(local('ghcr.io/plausible/community-edition:v3.2.2'))
+        with self.assertRaises(sp.PatchError):
+            sp.sync_line({'kind': 'local', 'container': 'x:y/..'})
+        self.assertEqual(sp.sync_line({'kind': 'postgres'}), (sp.SYNC_PREFIXES['postgres'], sp.SYNC_PATTERNS['postgres']))
         loose = lambda kind, ref: bool(re.match(sp.SYNC_LOOSE[kind].strip('/'), ref))
         self.assertTrue(loose('mongo', 'mongo@' + DIGEST) and loose('mongo', 'mongo:9') and loose('redis', 'redis:7.2'))
         self.assertFalse(loose('redis', 'bitnami/redis:7.2'))

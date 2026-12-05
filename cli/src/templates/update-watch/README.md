@@ -384,7 +384,13 @@ the container runs that image, it updates the copy and its change hashes (for a
 service also the raw compose and `service_applications.image`, or
 `service_databases.image` for an entry with `"part": "database"`. Coolify
 lists a Valkey inside a service as an application, so its entry has no `part`;
-a wrong part is refused with "No query results"). A standalone database
+a wrong part is refused with "No query results"). An entry with
+`"kind": "local"` is an image someone rebuilt on the host for that one container
+(`localhost/hatchkit-security/<container>:<YYYYMMDD>[-suffix]`, for example an
+upstream release with package upgrades on top). Nothing patches it
+automatically; once the container runs the rebuilt image, the entry lets
+Coolify's copy follow the image line and, with it, the service's
+`io.hatchkit.security.original-image` compose label. A standalone database
 (`standalonePostgres`, `standaloneRedis`, `standaloneMongo`: lists of UUIDs)
 has no stored compose: Coolify writes it from the model's `image` field at
 start, so that field follows the running image. In the proxy compose both the
