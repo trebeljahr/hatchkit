@@ -175,6 +175,26 @@ def run(args, timeout=120, check=False, input=None, cwd=None):
     return result
 
 
+def build(ref, dockerfile):
+    """`docker build` with the Dockerfile on stdin and no build context.
+
+    buildx writes its state under $DOCKER_CONFIG, by default /root/.docker. The
+    timer's unit runs with ProtectHome, where that path is read-only and the build
+    stops at "mkdir /root/.docker: read-only file system". Builds therefore keep
+    their state next to the snapshots. Pulls stay on the default config."""
+    config = SNAPSHOTS / 'docker-config'
+    config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    before = os.environ.get('DOCKER_CONFIG')
+    os.environ['DOCKER_CONFIG'] = str(config)
+    try:
+        return run(['docker', 'build', '--no-cache', '-t', ref, '-'], input=dockerfile, timeout=1800, check=True)
+    finally:
+        if before is None:
+            del os.environ['DOCKER_CONFIG']
+        else:
+            os.environ['DOCKER_CONFIG'] = before
+
+
 def read_json(path, default=None):
     try:
         return json.loads(Path(path).read_text())
@@ -844,8 +864,7 @@ def build_overlay(target, packages, record, log):
     number = int(previous.get('n') or 0) + 1
     overlay_ref = '%s:%s-hk%d' % (OVERLAY_REPOS['kuma'], tag, number)
     log('building %s from %s' % (overlay_ref, base))
-    run(['docker', 'build', '--no-cache', '-t', overlay_ref, '-'], input=overlay_dockerfile(base, user, packages),
-        timeout=1800, check=True)
+    build(overlay_ref, overlay_dockerfile(base, user, packages))
     after = package_versions(overlay_ref, packages)
     moved = {p: after[p] for p in packages if p in after and not version_ge(before[p], after[p])}
     if not moved:
@@ -1549,8 +1568,7 @@ def patch_discovery(target, base_ref, force_rollback, log):
         n += 1
         new_ref = '%s:%s-%d' % (DISCOVERY_REPO, stamp, n)
     log('building %s from %s' % (new_ref, base_ref))
-    run(['docker', 'build', '--no-cache', '-t', new_ref, '-'], input=discovery_dockerfile(old_ref, base_ref, user),
-        timeout=1800, check=True)
+    build(new_ref, discovery_dockerfile(old_ref, base_ref, user))
     landed = False
     try:
         new_image = image_id(new_ref)

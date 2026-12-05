@@ -888,6 +888,7 @@ class Discovery(unittest.TestCase):
             state['calls'].append(args)
             if args[:2] == ['docker', 'build']:
                 state['built'].append(input)
+                state['buildConfig'] = sp.os.environ.get('DOCKER_CONFIG')
             elif args[:2] == ['docker', 'compose']:
                 state['image'] = 'sha256:old' if BROKER_OLD in compose.read_text() else 'sha256:new'
             return NS(returncode=0, stdout='', stderr='')
@@ -921,6 +922,9 @@ class Discovery(unittest.TestCase):
         self.assertIn("image: 'traefik@sha256:", text, 'the Traefik line is untouched')
         build = next(c for c in state['calls'] if c[:2] == ['docker', 'build'])
         self.assertEqual((build[-1], '--no-cache' in build), ('-', True), 'Dockerfile over stdin, no build context')
+        # The timer's unit has ProtectHome: buildx cannot write /root/.docker there.
+        self.assertTrue(state['buildConfig'].endswith('/snap/docker-config') and Path(state['buildConfig']).is_dir())
+        self.assertNotEqual(sp.os.environ.get('DOCKER_CONFIG'), state['buildConfig'], 'only the build sees it')
         self.assertTrue(state['built'][0].startswith('FROM %s AS previous\nFROM %s\n' % (BROKER_OLD, BASE)))
         self.assertTrue(new_ref.startswith('localhost/'), 'a registry host, never a Docker Hub namespace')
         self.assertTrue(canary.call_args[1]['identity'])
@@ -1074,7 +1078,7 @@ class Overlay(unittest.TestCase):
                 built.append((args, kwargs['input']))
             return NS(returncode=0, stdout=out, stderr='')
         with tempfile.TemporaryDirectory() as folder, patch.object(sp, 'run', side_effect=fake), \
-                patch.object(sp, 'version_ge', string_ge):
+                patch.object(sp, 'SNAPSHOTS', Path(folder, 'snap')), patch.object(sp, 'version_ge', string_ge):
             target = self.compose(folder, 'louislam/uptime-kuma:2.5.9-rootless')
             overlay = sp.build_overlay(target, ['libbrotli1', 'chromium'], {}, lambda m: None)
         self.assertEqual(overlay['ref'], OVERLAY_REF)
