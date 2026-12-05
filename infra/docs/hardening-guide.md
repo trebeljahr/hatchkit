@@ -1259,6 +1259,8 @@ Two cases need more than the defaults:
 
 Use the existing configured alert transport with verified TLS. Healthy runs stay quiet; failures and unexpected changes alert. Avoid a second daily cron job alongside systemd, and do not solve mail errors by handing an unprivileged checker broad credential-file access.
 
+A host without the backup bundle has no alert transport. Do not copy SMTP credentials to it for this one check. Run `hatchkit alerts add-host <host> --ssh <target> --checks files`: the host then posts only the file check's timestamp and result to the independent monitor with its own ping key, and the monitor mails a failed, overdue or silent check. Until either path exists, the check records `mailError: NoAlertPath` and its service fails. Prove the path once: stop `hatchkit-health-publisher.timer`, wait for the monitor to report the host missing, then start it again.
+
 **Recovery:** Preserve findings and the old baseline. Investigate before accepting a change. Restore the previous checker/configuration if deployment fails; do not overwrite production data or discard incident evidence to get a green result.
 
 ---

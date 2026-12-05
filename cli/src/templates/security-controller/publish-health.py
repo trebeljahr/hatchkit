@@ -113,6 +113,18 @@ def _record_receipt(attempt,payload,components,delivery):
  if len(data.encode())>1024**2:raise ValueError('Receipt history exceeded bound')
  temporary=path.with_name(path.name+'.tmp');temporary.write_text(data);temporary.chmod(0o600);temporary.replace(path)
 
+def files_metadata():
+ """A host with no containers and no backups owes the monitor only its file check."""
+ return {'schema':1,'checks':{'files':simple('file-integrity-status.json')}}
+
+def selected_checks(cfg):
+ """None: every check (a backup host). ['files']: only the file check. The monitor
+ holds the same list per host and refuses a post that carries fewer checks."""
+ checks=cfg.get('checks')
+ if checks is None:return None
+ if checks!=['files']:raise ValueError('Unsupported check selection')
+ return checks
+
 def metadata(diagnostics=None):
  cfg=json.loads(pathlib.Path('/etc/hatchkit-backups/config.json').read_text())
  projects=[p['name']for p in cfg['projects']]
@@ -157,7 +169,7 @@ def main():
  host=socket.gethostname()
  expected=monitor_url(cfg.get('url'),host)
  if not re.fullmatch(r'[A-Za-z0-9_-]{43}',cfg.get('token','')):raise ValueError('Invalid ping credential')
- components={};payload=metadata(components);data=json.dumps(payload).encode();assert len(data)<=8192
+ components={};payload=files_metadata()if selected_checks(cfg)else metadata(components);data=json.dumps(payload).encode();assert len(data)<=8192
  attempt=uuid.uuid4().hex;record_receipt(attempt,payload,components,'attempted');delivery='accepted'
  req=urllib.request.Request(expected,data=data,method='POST',headers={'Authorization':'Bearer '+cfg['token'],'Content-Type':'application/json','User-Agent':'hatchkit-health-publisher/1.0'})
  try:

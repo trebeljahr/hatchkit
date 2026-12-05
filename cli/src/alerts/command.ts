@@ -10,11 +10,18 @@ import { randomBytes } from "node:crypto";
 import chalk from "chalk";
 import { getCloudflareProvisioner, getStore } from "../config.js";
 import { getSecret, SECRET_KEYS, setSecret } from "../utils/secrets.js";
+import { MONITOR_HOSTS_USAGE, runMonitorHostsCommand } from "./hosts.js";
 
 export const ALERTS_USAGE = `Usage:
   hatchkit alerts setup --url <https://monitor> --worker <script name> [--dry-run]
   hatchkit alerts open [--json]
   hatchkit alerts resolve <ID…> [--note <text>] [--json]
+${MONITOR_HOSTS_USAGE}
+
+deploy uploads the monitor Worker's code and keeps its bindings. add-host makes a
+host report to the monitor: ping key, Worker entry, publisher files and timer.
+--checks files is for a hardened host with no containers and no backups: it
+reports only its file-integrity check and holds no mail credentials.
 
 Unattended sessions read the resolver key only with HATCHKIT_KEYCHAIN_ACCESS=allow.`;
 
@@ -99,6 +106,10 @@ export async function runAlertsCommand(
   fetcher: typeof fetch = fetch,
 ): Promise<void> {
   const [sub, ...rest] = argv;
+  if (["deploy", "add-host", "remove-host"].includes(sub)) {
+    await runMonitorHostsCommand(sub, rest);
+    return;
+  }
   const json = rest.includes("--json");
   if (sub === "open") {
     const open = (await call("/open", { method: "GET" }, fetcher)) as Open;

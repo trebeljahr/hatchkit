@@ -7,17 +7,37 @@ import {DIGEST_LIMIT,poolSweep,sanitizeDigest,openItems,resolveItems} from './di
 // from host name to the name of that host's ping-secret binding, for example
 // {"web-1":"WEB_1_PING_KEY","ops-1":"OPS_1_PING_KEY"}. Without it every ping
 // answers 503 and every sweep fails, so a missing setting cannot look healthy.
-export function hostsOf(env) {
-  let keys = null;
-  try { keys = JSON.parse(env.PING_KEYS ?? ''); } catch {}
-  const valid = keys && typeof keys === 'object' && !Array.isArray(keys) && Object.keys(keys).length > 0 &&
-    Object.entries(keys).every(([host, binding]) => /^[a-z0-9-]{1,63}$/.test(host) &&
-      typeof binding === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(binding));
-  if (!valid) throw new Error('PING_KEYS is not configured');
-  return keys;
-}
+//
+// A host that runs only some checks (a hardened box with no containers and no
+// backups runs only the file check) is an object instead:
+// {"box-1":{"key":"BOX_1_PING_KEY","checks":["files"]}}. The Worker, not the
+// host, decides which checks a host owes: a full host that posts fewer is
+// refused, so a host cannot lower its own coverage.
 export const CHECKS = {process: 15*60, full: 28*3600, advisory: 8*3600,
   images: 36*3600, files: 28*3600, backups: 36*3600, restore: 9*86400};
+function hostEntries(env) {
+  let keys = null;
+  try { keys = JSON.parse(env.PING_KEYS ?? ''); } catch {}
+  const binding = value => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value);
+  const entry = value => binding(value) ? {key: value, checks: Object.keys(CHECKS)}
+    : value && typeof value === 'object' && !Array.isArray(value) && binding(value.key) &&
+      Object.keys(value).every(field => field === 'key' || field === 'checks') &&
+      Array.isArray(value.checks) && value.checks.length > 0 && new Set(value.checks).size === value.checks.length &&
+      value.checks.every(name => Object.hasOwn(CHECKS, name))
+      ? {key: value.key, checks: Object.keys(CHECKS).filter(name => value.checks.includes(name))} : null;
+  const valid = keys && typeof keys === 'object' && !Array.isArray(keys) && Object.keys(keys).length > 0 &&
+    Object.entries(keys).every(([host, value]) => /^[a-z0-9-]{1,63}$/.test(host) && entry(value));
+  if (!valid) throw new Error('PING_KEYS is not configured');
+  return Object.fromEntries(Object.entries(keys).map(([host, value]) => [host, entry(value)]));
+}
+/** host -> name of its ping-secret binding. */
+export function hostsOf(env) {
+  return Object.fromEntries(Object.entries(hostEntries(env)).map(([host, entry]) => [host, entry.key]));
+}
+/** host -> the checks it owes, in CHECKS order. */
+export function checksOf(env) {
+  return Object.fromEntries(Object.entries(hostEntries(env)).map(([host, entry]) => [host, entry.checks]));
+}
 // Coverage that is only incomplete waits for this UTC hour; a dark check does
 // not wait. Set DIGEST_UTC_HOUR on the Worker to move it near the hosts' own
 // digests.
@@ -27,10 +47,10 @@ export function digestHour(env) {
   return Number.isInteger(hour) && hour >= 0 && hour < 24 ? hour : DIGEST_UTC_HOUR;
 }
 const iso = ms => new Date(ms).toISOString();
-export function sanitize(body, now=Date.now()) {
+export function sanitize(body, now=Date.now(), names=Object.keys(CHECKS)) {
   if (!body || typeof body !== 'object' || !body.checks || body.schema !== 1) throw new Error('invalid heartbeat');
   const checks = {};
-  for (const name of Object.keys(CHECKS)) {
+  for (const name of names) {
     const row = body.checks[name];
     if (!row || typeof row.ok !== 'boolean' || typeof row.complete !== 'boolean') throw new Error('invalid check');
     const time = Date.parse(row.checkedAt);
@@ -59,11 +79,11 @@ export function pendingFor(host, heartbeat, now=Date.now()) {
   const c = heartbeat?.checks?.images;
   return c?.phase === 'initializing' && freshProgress(c,now) ? [`${host}: initial image inventory in progress`] : [];
 }
-export function issuesFor(host, heartbeat, now=Date.now()) {
+export function issuesFor(host, heartbeat, now=Date.now(), names=Object.keys(CHECKS)) {
   if (!heartbeat || now-Date.parse(heartbeat.receivedAt) > 20*60000) return [`${host}: publisher missing for more than 20 minutes`];
   const issues = [];
-  for (const [name, maximum] of Object.entries(CHECKS)) {
-    const c = heartbeat.checks[name];
+  for (const name of names) {
+    const maximum = CHECKS[name], c = heartbeat.checks[name];
     if (name === 'images' && c?.phase === 'initializing' && freshProgress(c,now)) continue;
     if (name === 'images' && (c?.phase === 'failed' || (['initializing','refreshing'].includes(c?.phase) && !freshProgress(c,now)))) issues.push(`${host}: images scan failed or stalled`);
     else if (!c || !c.checkedAt || now-Date.parse(c.checkedAt) > maximum*1000) issues.push(`${host}: ${name} check missing or overdue`);
@@ -87,7 +107,8 @@ function issueCommand(issue) {
   const host=issue.split(':')[0];
   if(/publisher missing/.test(issue))return `tailscale ssh ${host} systemctl status hatchkit-health-publisher.timer`;
   if(/backups|restore/.test(issue))return `hatchkit backup status --host ${host} --json`;
-  if(/process|full|file integrity|files/.test(issue))return `hatchkit host integrity --host ${host} --json`;
+  if(/file integrity|: files /.test(issue))return `tailscale ssh ${host} sudo cat /var/lib/hatchkit-backups/file-integrity-status.json`;
+  if(/process|full/.test(issue))return `hatchkit host integrity --host ${host} --json`;
   if(/advisory|images|digest/.test(issue))return `hatchkit host updates --host ${host} --json`;
   return 'hatchkit doctor --json';
 }
@@ -122,16 +143,16 @@ async function readSmall(request,limit=8192) {
 /** Every monitor issue now (dark, failing, incomplete). */
 export async function monitorIssues(env, now=Date.now()) {
   const issues=[];
-  for(const host of Object.keys(hostsOf(env))) issues.push(...issuesFor(host,await jsonObject(env.STATE,`hosts/${host}.json`),now));
+  for(const [host,names] of Object.entries(checksOf(env))) issues.push(...issuesFor(host,await jsonObject(env.STATE,`hosts/${host}.json`),now,names));
   return issues;
 }
 /** POOL_MAIL=1: no mail of its own; the monitor's issues go into the one daily digest. */
 const pooledMail=env=>env.POOL_MAIL==='1';
 export async function sweep(env, now=Date.now()) {
   const issues=[],pending=[];
-  for(const host of Object.keys(hostsOf(env))) {
+  for(const [host,names] of Object.entries(checksOf(env))) {
     const heartbeat=await jsonObject(env.STATE,`hosts/${host}.json`);
-    issues.push(...issuesFor(host,heartbeat,now));pending.push(...pendingFor(host,heartbeat,now));
+    issues.push(...issuesFor(host,heartbeat,now,names));pending.push(...pendingFor(host,heartbeat,now));
   }
   const previous=await jsonObject(env.STATE,'sweep.json') || {};
   const urgent=issues.filter(issue=>issueKind(issue)!=='digest'),quiet=issues.filter(issue=>issueKind(issue)==='digest');
@@ -193,7 +214,7 @@ export default {
       if(!await authorized(bearer,env[keys[host]]))return new Response('Forbidden',{status:403});
       const old=await jsonObject(env.STATE,`hosts/${host}.json`);
       if(old && Date.now()-Date.parse(old.receivedAt)<30000)return new Response('Rate limited',{status:429});
-      try {const safe=sanitize(await readSmall(request));await env.STATE.put(`hosts/${host}.json`,JSON.stringify(safe));return Response.json({accepted:true});}
+      try {const safe=sanitize(await readSmall(request),Date.now(),checksOf(env)[host]);await env.STATE.put(`hosts/${host}.json`,JSON.stringify(safe));return Response.json({accepted:true});}
       catch {return new Response('Invalid heartbeat',{status:400});}
     }
     if(url.pathname==='/test' && request.method==='POST' && await authorized(bearer,env.READER_KEY)) {

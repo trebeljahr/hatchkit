@@ -200,6 +200,36 @@ class PublisherBoundary(unittest.TestCase):
     self.assertEqual(r['delivery'],outcome)
     for private in [cfg['token'],'PRIVATE_PROVIDER_DETAIL','Authorization',cfg['url']]:self.assertNotIn(private,text)
 
+ def test_a_files_only_host_publishes_just_the_file_check_without_a_backup_config(self):
+  with tempfile.TemporaryDirectory()as folder,patch.object(pub,'WORK',pathlib.Path(folder)):
+   (pub.WORK/'file-integrity-status.json').write_text(json.dumps({'checkedAt':'2026-12-05T04:40:00+00:00','ok':False,'exitCode':64,'issue':'PRIVATE_ISSUE','log':'/PRIVATE/PATH'}))
+   cfg={'url':'https://security-monitor.example.workers.dev/ping/box-1','token':'A'*43,'checks':['files']}
+   original=pathlib.Path.read_text;sent=[]
+   def read(path,*a,**kw):
+    if str(path)=='/etc/hatchkit-security/publisher.json':return json.dumps(cfg)
+    if str(path)=='/etc/hatchkit-backups/config.json':raise FileNotFoundError(path)
+    return original(path,*a,**kw)
+   class Response:
+    status=200
+    def __enter__(self):return self
+    def __exit__(self,*args):pass
+    def read(self,*args):return b'{"accepted":true}'
+   class Opener:
+    def open(self,request,**kw):sent.append(json.loads(request.data));return Response()
+   with patch.object(pathlib.Path,'read_text',read),patch.object(pub.socket,'gethostname',return_value='box-1'),patch.object(pub.urllib.request,'build_opener',return_value=Opener()):
+    pub.main()
+    self.assertEqual(sent,[{'schema':1,'checks':{'files':{'checkedAt':'2026-12-05T04:40:00+00:00','ok':False,'complete':True,'findings':0}}}])
+    self.assertNotIn('PRIVATE',json.dumps(sent))
+    # A missing status is incomplete, never healthy.
+    (pub.WORK/'file-integrity-status.json').unlink();self.assertEqual(pub.files_metadata()['checks']['files'],{'checkedAt':None,'ok':False,'complete':False,'findings':0})
+    # Only the whole set or exactly the file check; a full host still needs its backup config.
+    for bad in (['files','process'],[],'files',['process']):
+     cfg['checks']=bad
+     with self.assertRaises(ValueError):pub.main()
+    del cfg['checks']
+    with self.assertRaises(FileNotFoundError):pub.main()
+   self.assertEqual(json.loads((pub.WORK/'health-publisher-history.json').read_text())['attempts'][0]['delivery'],'accepted')
+
  def test_monitor_url_is_the_https_ping_path_for_this_host(self):
     ok='https://monitor.example.net/ping/web-1'
     self.assertEqual(pub.monitor_url(ok,'web-1'),ok)

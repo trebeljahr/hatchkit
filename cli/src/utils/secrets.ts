@@ -131,6 +131,9 @@ export const SECRET_KEYS = {
   /** Lets this machine mark pooled-digest items done on the security monitor
    *  Worker (`hatchkit alerts resolve`); the Worker holds it as RESOLVER_KEY. */
   securityMonitorResolverKey: "security-monitor:resolver-key",
+  /** One host's ping secret for the security monitor Worker, which holds
+   *  the same value as a secret binding (`hatchkit alerts add-host`). */
+  securityMonitorPingKey: (host: string) => `security-monitor:ping:${host}`,
   /** The audit Worker's own SES key: ses:SendEmail from one address to
    *  Rico only. Not hatchkit's SES admin key (`ses:*` above). */
   cloudflareAuditSesAccessKeyId: "cloudflare:audit-ses:access-key-id",

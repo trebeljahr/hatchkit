@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {sanitize,issuesFor,pendingFor,sweep,CHECKS,issueKind,DIGEST_UTC_HOUR,digestHour,hostsOf} from './src/templates/security-controller/worker-core.mjs';
+import worker,{sanitize,issuesFor,pendingFor,sweep,CHECKS,issueKind,DIGEST_UTC_HOUR,digestHour,hostsOf,checksOf,monitorIssues,monitorDocument} from './src/templates/security-controller/worker-core.mjs';
 const now=Date.parse('2026-10-23T04:00:00Z');
 const healthy={schema:1,checks:Object.fromEntries(Object.keys(CHECKS).map(k=>[k,{checkedAt:new Date(now).toISOString(),ok:true,complete:true,findings:0}]))};
 const clean=sanitize({...healthy,secret:'MUST_NOT_LEAVE_HOST'},now);
@@ -103,3 +103,44 @@ console.log('Per-host authentication, cross-host denial and replay limiting pass
   assert.equal(digestHour({DIGEST_UTC_HOUR:'7'}),7);
   assert.equal(digestHour({DIGEST_UTC_HOUR:'24'}),DIGEST_UTC_HOUR);
 }
+
+// A files-only host (no containers, no backups) owes only its file check. The
+// Worker's own PING_KEYS decides that, so a full host cannot post fewer checks.
+{
+  const keys={'app-vps':'APP_PING_KEY','box-1':{key:'BOX_PING_KEY',checks:['files']}};
+  const store=new Map();
+  const local={PING_KEYS:JSON.stringify(keys),APP_PING_KEY:'a'.repeat(43),BOX_PING_KEY:'b'.repeat(43),
+    STATE:{get:async k=>store.has(k)?{json:async()=>structuredClone(store.get(k))}:null,put:async(k,v)=>store.set(k,JSON.parse(v))}};
+  assert.deepEqual(hostsOf(local),{'app-vps':'APP_PING_KEY','box-1':'BOX_PING_KEY'});
+  assert.deepEqual(checksOf(local),{'app-vps':Object.keys(CHECKS),'box-1':['files']});
+  for(const bad of [{key:'BOX_PING_KEY',checks:[]},{key:'BOX_PING_KEY',checks:['nope']},{key:'BOX_PING_KEY'},{key:'box',checks:['files']},
+    {key:'BOX_PING_KEY',checks:['files','files']},{key:'BOX_PING_KEY',checks:['files'],extra:1},['files']])
+    assert.throws(()=>hostsOf({PING_KEYS:JSON.stringify({'box-1':bad})}),/not configured/);
+  const stamp=new Date().toISOString();
+  const row={checkedAt:stamp,ok:true,complete:true,findings:0};
+  const post=(host,key,body)=>worker.fetch(new Request(`https://monitor.example.com/ping/${host}`,{method:'POST',headers:{Authorization:`Bearer ${key}`},body:JSON.stringify(body)}),local);
+  const filesOnly={schema:1,checks:{files:row}};
+  assert.equal((await post('app-vps','a'.repeat(43),filesOnly)).status,400); // a full host cannot downgrade itself
+  assert.equal((await post('box-1','a'.repeat(43),filesOnly)).status,403);   // nor use another host's key
+  assert.equal((await post('box-1','b'.repeat(43),{schema:1,checks:{}})).status,400);
+  assert.equal((await post('box-1','b'.repeat(43),{...filesOnly,checks:{files:row,process:{...row,secret:'X'}}})).status,200);
+  assert.deepEqual(Object.keys(store.get('hosts/box-1.json').checks),['files']); // extra checks are not stored
+  const at=Date.now();
+  const mine=async when=>(await monitorIssues(local,when)).filter(issue=>issue.startsWith('box-1:'));
+  assert.deepEqual(await mine(at),[]);
+  assert.deepEqual(await mine(at+21*60000),['box-1: publisher missing for more than 20 minutes']);
+  const heartbeat=store.get('hosts/box-1.json');
+  assert.deepEqual(issuesFor('box-1',{...heartbeat,checks:{files:{...row,ok:false}}},at,['files']),['box-1: file integrity reported changes or failed; inspect its local status']);
+  assert.deepEqual(issuesFor('box-1',{...heartbeat,receivedAt:new Date(at+29*3600000).toISOString()},at+29*3600000,['files']),['box-1: files check missing or overdue']);
+  assert.deepEqual(issuesFor('box-1',{...heartbeat,checks:{files:{...row,checkedAt:null,ok:false,complete:false}}},at,['files']),['box-1: files check missing or overdue']);
+  // A failed file check on a files-only host is mailed like any other host's.
+  let mails=[];const mailer={...local,EMAIL:{send:async m=>{mails.push(m);return{messageId:'m'};}},MAIL_FROM:'security@example.com',MAIL_TO:'owner@example.com'};
+  store.set('hosts/app-vps.json',sanitize(healthy,at));
+  await sweep(mailer,at+21*60000);
+  assert.equal(mails.length,1);assert.match(mails[0].subject,/VPS monitor/);
+  assert(JSON.stringify(mails[0]).includes('box-1: publisher missing'));
+  const doc=monitorDocument(['box-1: files check missing or overdue'],['box-1: file integrity reported changes or failed; inspect its local status'],false);
+  for(const item of doc.sections.needs)assert.equal(item.command,'tailscale ssh box-1 sudo cat /var/lib/hatchkit-backups/file-integrity-status.json');
+  assert.equal(monitorDocument(['app-vps: process needs attention (2 finding(s))'],[],false).sections.needs[0].command,'hatchkit host integrity --host app-vps --json');
+}
+console.log('security controller: files-only hosts ok');

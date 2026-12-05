@@ -6680,6 +6680,7 @@ function printHelp(topic?: HelpTopic): void {
     host updates    Flag shared services (Coolify, Traefik, Plausible, …) that a high/critical advisory covers (read-only; install = four-hour checks + daily image scan)
     audit cloudflare  Report tokens, audit-log entries and resources hatchkit did not create (read-only)
     alerts open|resolve  List the pooled digest's open items; mark one done (see alerts setup)
+    alerts deploy|add-host|remove-host  Upload the monitor Worker; make a host report to it
     infra plan|apply <stack>  Run one of hatchkit's own Terraform stacks (ota-updates) with a minted run token
     email           Set up Cloudflare Email Routing + MX/SPF/DMARC (setup/status)
     keys show <p>   Print the dotenvx private key for a project

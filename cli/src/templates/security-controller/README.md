@@ -50,7 +50,7 @@ Upload as one ES-module Worker, `worker.mjs` as the main module:
 | `STATE` | R2 bucket | `hosts/<host>.json`, `sweep.json`, `storage.json` |
 | `EMAIL` | send_email | Destination `MAIL_TO` must be a verified Email Routing address |
 | `MAIL_FROM`, `MAIL_TO` | variables | |
-| `PING_KEYS` | variable | JSON, host → ping-secret binding name, e.g. `{"app-vps":"APP_PING_KEY"}` |
+| `PING_KEYS` | variable | JSON, host → ping-secret binding name, e.g. `{"app-vps":"APP_PING_KEY"}`. A host that owes only some checks: `{"box-1":{"key":"BOX_1_PING_KEY","checks":["files"]}}` |
 | `<HOST>_PING_KEY` | secrets | One per host, named in `PING_KEYS` |
 | `READER_KEY` | secret | Bearer for `GET /status`, `GET /open` and `POST /test` |
 | `POOL_MAIL` | variable | `1`: send the pooled digest instead of the monitor's own mail |
@@ -65,6 +65,29 @@ Upload as one ES-module Worker, `worker.mjs` as the main module:
 Keep existing secrets when you upload a new version (`keep_bindings:
 ["secret_text"]` in the upload metadata, or `wrangler deploy` with the
 secrets set once through `wrangler secret put`).
+
+## Hosts and code updates
+
+After the Worker exists with the bindings above, the CLI maintains it. Each
+command takes `--dry-run`.
+
+```bash
+hatchkit alerts setup --url <https://monitor> --worker <script name>
+hatchkit alerts deploy
+hatchkit alerts add-host <host> --ssh <target> [--checks files]
+hatchkit alerts remove-host <host> --ssh <target>
+```
+
+- `deploy` uploads these five modules. It reads the Worker's bindings and
+  sends the plain ones back unchanged; secrets stay (`keep_bindings`).
+- `add-host` creates the ping key (keychain `security-monitor:ping:<host>`),
+  sets it as the secret `<HOST>_PING_KEY`, adds the host to `PING_KEYS`,
+  uploads, then installs `publish-health.py`, its units and
+  `/etc/hatchkit-security/publisher.json` over SSH and starts the timer.
+- `--checks files` is for a host with no containers and no backups. It owes
+  only the `files` check (AIDE) and holds no mail credentials. The Worker
+  refuses a post that carries fewer checks than `PING_KEYS` lists for that
+  host, so a host cannot lower its own coverage.
 
 ## Storage watch setup
 

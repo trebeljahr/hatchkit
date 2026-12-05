@@ -73,6 +73,23 @@
     enabled: true
     state: started
 
+- name: Look for an alert path
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /etc/hatchkit-backups/config.json
+    - /etc/hatchkit-security/publisher.json
+  register: file_integrity_alert_paths
+
+- name: Explain how a host without the backup bundle alerts
+  ansible.builtin.debug:
+    msg: >-
+      This host has no backup-alert mail and no monitor publisher, so a failed
+      file check reaches nobody and records mailError NoAlertPath. From the
+      operator's machine run:
+      hatchkit alerts add-host {{ ansible_hostname }} --ssh <target> --checks files
+  when: file_integrity_alert_paths.results | selectattr('stat.exists') | list | length == 0
+
 - name: Enable kernel auditing
   ansible.builtin.service:
     name: auditd

@@ -111,7 +111,35 @@ AIDE file checks, kernel-audit configuration, and the independent security monit
 - The [file-integrity role](https://github.com/trebeljahr/hatchkit/tree/main/infra/ansible/roles/file_integrity) installs host file/audit coverage. A running audit daemon alone does not prove required rules reached the kernel.
 - The [security-controller templates](https://github.com/trebeljahr/hatchkit/tree/main/cli/src/templates/security-controller) publish fixed timestamps and counts to a separate monitor.
 
-The monitor Worker reads its hosts from the `PING_KEYS` variable, a JSON object from each host name to the name of that host's ping-secret binding. Without it, every ping answers 503 and every sweep fails. Each host's publisher accepts only `https://<monitor>/ping/<its own hostname>` from `/etc/hatchkit-security/publisher.json`. Hatchkit does not install either part for you; review both before deploying them. Its five-minute publication sends no logs, records, environment values, or backup keys.
+The monitor Worker reads its hosts from the `PING_KEYS` variable, a JSON object from each host name to the name of that host's ping-secret binding. Without it, every ping answers 503 and every sweep fails. Each host's publisher accepts only `https://<monitor>/ping/<its own hostname>` from `/etc/hatchkit-security/publisher.json`. Its five-minute publication sends no logs, records, environment values, or backup keys.
+
+Create the Worker and its bindings once, by the template's README. After that, three commands maintain it. Each takes `--dry-run`, which prints the plan and writes nothing:
+
+```bash
+hatchkit alerts deploy --dry-run
+hatchkit alerts add-host <host> --ssh <target> --dry-run
+hatchkit alerts remove-host <host> --ssh <target> --dry-run
+```
+
+- `deploy` uploads the Worker's code with the operator token. It reads the Worker's bindings first and sends them back unchanged; secrets stay on the Worker.
+- `add-host` creates the host's ping key in the keychain, sets it on the Worker, adds the host to `PING_KEYS`, and installs the publisher and its timer over SSH. The key travels on SSH standard input. `<host>` must be the machine's own hostname, and `<target>` an SSH target whose user can run `sudo -n`.
+- `remove-host` stops the publisher, takes the host out of `PING_KEYS` and deletes both copies of the key.
+
+### A host with no containers and no backups
+
+A hardened host that runs neither Coolify nor the backup bundle has no SMTP settings, so its AIDE check cannot mail. Give it the monitor instead:
+
+```bash
+hatchkit alerts add-host <host> --ssh <target> --checks files
+```
+
+- The host reports only its file check. Its `PING_KEYS` entry is `{"key":"<BINDING>","checks":["files"]}`, and its `publisher.json` carries `"checks": ["files"]`.
+- The host holds a ping key and no mail credentials. The key can only post that host's timestamps and counts.
+- The monitor mails when the file check fails, when it is older than 28 hours, and when the publisher has been silent for 20 minutes. With `POOL_MAIL=1` these go into the daily mail.
+- The Worker decides which checks a host owes. A host listed for every check cannot switch itself to `files`: the Worker refuses the post, and the host shows as missing.
+- `file-integrity.py` skips local mail on such a host and records `"alertPath": "monitor"`. With no backup bundle and no publisher, it records `"mailError": "NoAlertPath"` and the service fails, so a host that cannot alert anyone never looks healthy.
+
+Run the [file-integrity role](https://github.com/trebeljahr/hatchkit/tree/main/infra/ansible/roles/file_integrity) first; `add-host --checks files` refuses a host without the file check.
 
 The same Worker can also watch Cloudflare storage. Once a day it reads the size of every R2 bucket, Workers KV namespace and D1 database in one account with a read-only token. It mails when one passes 80 % of its limit or grows more than 1 GB in a day. Setup and limits are in the template's [README](https://github.com/trebeljahr/hatchkit/blob/main/cli/src/templates/security-controller/README.md).
 

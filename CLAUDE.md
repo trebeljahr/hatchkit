@@ -164,7 +164,15 @@ rotation URL, scopes, and `hatchkit config add <provider>` command.
   stay local (`alerts.send_email` returns `POOLED`). `hatchkit alerts
   setup|open|resolve` (`cli/src/alerts/command.ts`) lists and resolves items
   with the keychain's `security-monitor:resolver-key`. Tests:
-  `test-digest-pool.mjs`, `test-alerts-command.ts`, `test-ops-digest.py`. `hatchkit_mail.py` and
+  `test-digest-pool.mjs`, `test-alerts-command.ts`, `test-ops-digest.py`.
+  `hatchkit alerts deploy|add-host|remove-host` (`cli/src/alerts/hosts.ts`,
+  test `test-alerts-hosts.ts`) upload the Worker with its bindings read back
+  and add a host: ping key (keychain `security-monitor:ping:<host>`), Worker
+  secret, `PING_KEYS`, publisher over SSH. `--checks files` is a host with no
+  containers and no backups: `PING_KEYS` entry `{key,checks:["files"]}`,
+  `publisher.json` `"checks":["files"]`, no local mail
+  (`file-integrity.py`: `alertPath: monitor`, or `mailError: NoAlertPath`
+  when neither path exists). Production writes; `--dry-run` and ask first. `hatchkit_mail.py` and
   `security-controller/mail-core.mjs` render the same bytes;
   `cli/test-ops-digest.py` pins that, the gating and the size cap.
 - App image fixes come from each repo's own pipeline, never from a host (no

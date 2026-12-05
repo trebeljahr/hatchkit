@@ -13,6 +13,8 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('integrity', Path(__file__).parent / 'src/templates/file-integrity/file-integrity.py')
 integrity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(integrity)
+# The mail tests below stand for a backup host: its alerts module exists.
+integrity.ALERTS_MODULE = Path(__file__)
 
 
 class FileIntegrityAlerts(unittest.TestCase):
@@ -305,6 +307,41 @@ class PackageExplainedChanges(unittest.TestCase):
             self.assertIn('baseline is missing', status['issue'])
             self.assertNotIn('autoAccepted', status)
             self.assertEqual(len(messages), 1)
+
+    def test_a_host_without_the_backup_bundle_reports_through_the_monitor_or_fails_loudly(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            publisher = root / 'publisher.json'
+            with patch.object(integrity, 'WORK', root), patch.object(integrity, 'STATUS', root / 'status.json'), \
+                 patch.object(integrity, 'ALERTS_MODULE', root / 'alerts.py'), \
+                 patch.object(integrity, 'ALERTS_CONFIG', root / 'config.json'), \
+                 patch.object(integrity, 'PUBLISHER', publisher), contextlib.redirect_stdout(io.StringIO()):
+                # Neither local mail nor a publisher: nobody would hear of the finding.
+                self.assertEqual(integrity.check(), 1)
+                silent = json.loads((root / 'status.json').read_text())
+                self.assertEqual(silent['mailError'], 'NoAlertPath')
+                publisher.write_text('{}')
+                self.assertEqual(integrity.check(), 1)
+                status = json.loads((root / 'status.json').read_text())
+            self.assertNotIn('mailError', status)
+            self.assertEqual(status['alertPath'], 'monitor')
+            self.assertFalse(status['ok'])
+            self.assertIn('baseline is missing', status['issue'])
+            self.assertNotIn('notifiedFingerprint', status)
+
+    def test_a_backup_host_with_a_broken_bundle_still_records_the_mail_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'config.json').write_text('{}')
+            with patch.object(integrity, 'WORK', root), patch.object(integrity, 'STATUS', root / 'status.json'), \
+                 patch.object(integrity, 'ALERTS_MODULE', root / 'alerts.py'), \
+                 patch.object(integrity, 'ALERTS_CONFIG', root / 'config.json'), \
+                 patch.object(integrity, 'PUBLISHER', root / 'publisher.json'), \
+                 patch.dict(sys.modules, {'alerts': None}), contextlib.redirect_stdout(io.StringIO()):
+                (root / 'publisher.json').write_text('{}')
+                self.assertEqual(integrity.check(), 1)
+            status = json.loads((root / 'status.json').read_text())
+            self.assertIn(status['mailError'], ('ImportError', 'ModuleNotFoundError'))
 
 
 if __name__ == '__main__':

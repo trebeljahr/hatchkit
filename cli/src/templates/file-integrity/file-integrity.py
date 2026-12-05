@@ -27,6 +27,11 @@ import tempfile
 WORK = Path('/var/lib/hatchkit-security/aide')
 STATUS = Path('/var/lib/hatchkit-backups/file-integrity-status.json')
 CONFIG = '/etc/hatchkit-security/aide.conf'
+# Local mail needs the backup bundle (its alerts module and SMTP settings). A
+# host without it reports through the independent monitor's publisher instead.
+ALERTS_MODULE = Path('/opt/hatchkit-backups/alerts.py')
+ALERTS_CONFIG = Path('/etc/hatchkit-backups/config.json')
+PUBLISHER = Path('/etc/hatchkit-security/publisher.json')
 # Files Hatchkit itself rewrites: accepted only when their hash equals the
 # record the writer left beside its own status, never by path alone.
 SELF_MANAGED = {'/etc/hatchkit-security/image-assessments.json': ('/var/lib/hatchkit-backups/review-renewal.json',
@@ -266,11 +271,19 @@ def check():
         fingerprint = finding_fingerprint(log)
         # The same diff is not news: it stays in the daily digest until reviewed.
         state.update({k: previous[k] for k in ('lastSentAt', 'notifiedFingerprint') if k in previous})
-        if fingerprint != previous.get('notifiedFingerprint'):
+        if not ALERTS_MODULE.is_file() and not ALERTS_CONFIG.is_file():
+            # No backup bundle, so no local mail. The publisher sends this status
+            # to the monitor, which mails. With neither path nobody would hear of
+            # the finding, and that must stay a visible failure.
+            if PUBLISHER.is_file():
+                state['alertPath'] = 'monitor'
+            else:
+                state['mailError'] = 'NoAlertPath'
+        elif fingerprint != previous.get('notifiedFingerprint'):
             try:
                 sys.path.insert(0, '/opt/hatchkit-backups')
                 from alerts import send_email
-                config = json.loads(Path('/etc/hatchkit-backups/config.json').read_text())
+                config = json.loads(ALERTS_CONFIG.read_text())
                 host = socket.gethostname()
                 state['messageId'] = send_email(config['alerts'], '[Hatchkit] ' + host + ': file changes to review', {
                     'title': 'File changes to review', 'host': host,

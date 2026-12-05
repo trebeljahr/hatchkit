@@ -84,7 +84,8 @@ function monitorCommand(issue) {
   if(/publisher missing/.test(issue))return `tailscale ssh ${host} systemctl status hatchkit-health-publisher.timer`;
   if(/digest not received/.test(issue))return `tailscale ssh ${host} systemctl status hatchkit-backup-alerts.service`;
   if(/backups|restore/.test(issue))return `hatchkit backup status --host ${host} --json`;
-  if(/process|full|file integrity|files/.test(issue))return `hatchkit host integrity --host ${host} --json`;
+  if(/file integrity|: files /.test(issue))return `tailscale ssh ${host} sudo cat /var/lib/hatchkit-backups/file-integrity-status.json`;
+  if(/process|full/.test(issue))return `hatchkit host integrity --host ${host} --json`;
   if(/advisory|images|digest/.test(issue))return `hatchkit host updates --host ${host} --json`;
   return 'hatchkit doctor --json';
 }
