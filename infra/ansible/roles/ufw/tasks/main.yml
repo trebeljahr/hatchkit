@@ -133,6 +133,36 @@
   changed_when: false
   when: ufw_docker_mitigation and ufw_docker_present.rc != 0
 
+# ufw-docker's block declares the DOCKER-USER chain, and loading it empties
+# that chain first. A host whose operator already keeps rules there (an
+# origin lock, per-port drops) would lose them on the reload, so the first
+# install stops and asks.
+- name: Read rules already in DOCKER-USER
+  ansible.builtin.shell: |
+    set -o pipefail
+    if grep -q 'BEGIN UFW AND DOCKER' /etc/ufw/after.rules; then exit 0; fi
+    iptables -S DOCKER-USER 2>/dev/null | grep '^-A ' | grep -vx -- '-A DOCKER-USER -j RETURN' || true
+  args:
+    executable: /bin/bash
+  register: ufw_docker_user_rules
+  changed_when: false
+  check_mode: false
+  when: ufw_docker_mitigation
+
+- name: Stop before replacing DOCKER-USER rules this role did not write
+  ansible.builtin.fail:
+    msg: >
+      DOCKER-USER on {{ inventory_hostname }} already holds
+      {{ ufw_docker_user_rules.stdout_lines | length }} rule(s) that ufw-docker
+      did not write. Installing ufw-docker replaces the whole chain. Move what
+      you need into `ufw route` rules (ufw_docker_allowed_ports) and run again
+      with -e ufw_docker_replace_existing_rules=true, or keep your own rules
+      with ufw_docker_mitigation: false.
+  when:
+    - ufw_docker_mitigation
+    - ufw_docker_user_rules.stdout_lines | length > 0
+    - not ufw_docker_replace_existing_rules
+
 # The script prints its diff on stdout and "Backing up …" on stderr, and only
 # when it rewrote a rules file. The block takes effect on the reload.
 - name: Run ufw-docker install (writes block to /etc/ufw/after.rules)

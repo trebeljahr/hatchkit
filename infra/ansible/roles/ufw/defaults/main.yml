@@ -37,6 +37,10 @@ ufw_restrict_ssh_to_tailscale: false
 # a provider firewall is the one control you want.
 ufw_docker_mitigation: true
 
+# The first install empties the DOCKER-USER chain. The role stops when that
+# chain already holds rules of your own; true lets it replace them.
+ufw_docker_replace_existing_rules: false
+
 # Container ports reachable from the internet, via `ufw route allow`.
 # These are the ports INSIDE the container (the rule sees traffic after
 # Docker's port mapping): Traefik listens on 80/443 in its container too.

@@ -109,12 +109,23 @@ for (const name of COOLIFY_STACKS) {
     /local\.dns_proxied \? module\.cloudflare_ips\.cidrs : \["0\.0\.0\.0\/0", "::\/0"\]/,
     `${name}: proxied DNS locks 80/443 to Cloudflare`,
   );
-  assert.match(stack(name, "outputs.tf"), /ssh -L 8000:localhost:8000/, `${name}: tunnel in next steps`);
+  assert.match(
+    stack(name, "outputs.tf"),
+    /ssh -L 8000:localhost:8000/,
+    `${name}: tunnel in next steps`,
+  );
 }
 
 // 3. One copy of Cloudflare's ranges.
 {
-  const pinned = join(repo, "cli", "src", "templates", "update-watch", "update-watch-cloudflare.json");
+  const pinned = join(
+    repo,
+    "cli",
+    "src",
+    "templates",
+    "update-watch",
+    "update-watch-cloudflare.json",
+  );
   const moduleDir = join(infra, "terraform", "modules", "cloudflare-ips");
   const moduleMain = readFileSync(join(moduleDir, "main.tf"), "utf-8");
   const relative = /pinned\s*=\s*"\$\{path\.module\}\/([^"]+)"/.exec(moduleMain)?.[1];
@@ -214,6 +225,11 @@ coolify_bootstrapped = true
     "a rewritten rules file reloads UFW",
   );
   assert.match(tasks, /iptables -S DOCKER-USER/, "the role checks the rules are loaded");
+  assert.match(
+    tasks,
+    /not ufw_docker_replace_existing_rules/,
+    "the role does not empty a DOCKER-USER chain it did not write",
+  );
 }
 
 console.log("✓ a new host starts closed");
