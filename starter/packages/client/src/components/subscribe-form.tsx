@@ -17,7 +17,6 @@ type Status =
   | { kind: "idle" }
   | { kind: "submitting" }
   | { kind: "success" }
-  | { kind: "already-subscribed"; delivered: boolean }
   | { kind: "error"; message: string };
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "";
@@ -75,15 +74,9 @@ export function SubscribeForm({ magnet }: SubscribeFormProps = {}) {
         });
         return;
       }
-      const data = (await res.json().catch(() => ({}))) as {
-        alreadySubscribed?: boolean;
-        delivered?: boolean;
-      };
-      setStatus(
-        data.alreadySubscribed
-          ? { kind: "already-subscribed", delivered: data.delivered === true }
-          : { kind: "success" },
-      );
+      // The server answers every valid address the same way, so this form
+      // cannot tell (or show) whether the address is subscribed.
+      setStatus({ kind: "success" });
     } catch {
       setStatus({ kind: "error", message: "Network error. Please try again." });
     }
@@ -95,22 +88,11 @@ export function SubscribeForm({ magnet }: SubscribeFormProps = {}) {
         <p className="font-medium">Check your inbox.</p>
         <p className="mt-1 text-gray-600">
           {magnet
-            ? "Tap the confirmation link to finish. We then email you the download link."
-            : "Tap the confirmation link to finish."}{" "}
-          Spam folder is the usual suspect if it does not surface.
+            ? "If this address is new, the email has a confirmation link, and the download link follows once you confirm. If you are already subscribed, the email has the download link."
+            : "If this address is new, the email has a confirmation link. If you are already subscribed, we send nothing."}
         </p>
-      </div>
-    );
-  }
-
-  if (status.kind === "already-subscribed") {
-    return (
-      <div role="status" aria-live="polite" className="rounded-lg border p-5 text-sm">
-        <p className="font-medium">You are already on the list.</p>
         <p className="mt-1 text-gray-600">
-          {status.delivered
-            ? "We emailed you the download link."
-            : "That address is already a confirmed subscriber. Nothing to do."}
+          No email? Look in the spam folder. We send at most three emails a day to one address.
         </p>
       </div>
     );

@@ -43,6 +43,17 @@ export interface MagnetBucket {
   } | null>;
 }
 
+/** The part of a KV namespace binding this Worker uses. */
+export interface MailBudgetStore {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, options: { expiration: number }): Promise<void>;
+}
+
+/** The part of the Worker's execution context this module uses. */
+export interface Deferral {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
 export interface Env {
   LISTMONK_URL: string;
   LISTMONK_API_USER: string;
@@ -56,7 +67,13 @@ export interface Env {
   /** Origin this Worker answers on; the confirm and download links point here. */
   API_URL: string;
   SITE_NAME: string;
+  /** Per client IP. Required: without it the form answers with an error. */
   SUBSCRIBE_LIMITER?: RateLimit;
+  /** Per address: how often the form may mail one inbox. Required too. */
+  MAIL_LIMITER?: RateLimit;
+  /** Optional KV namespace for the daily cap per address (three mails per
+   *  24 hours). Keys are HMACs of the address, never the address. */
+  MAIL_BUDGET?: MailBudgetStore;
   /** R2 bucket holding `object` magnets. Only needed when one exists. */
   MAGNETS?: MagnetBucket;
   /** Origin of the confirm broker (`hatchkit listmonk broker`). Lets a
@@ -75,11 +92,16 @@ const SUBSCRIBE_PATH = "/api/newsletter/subscribe";
 const CONFIRM_PATH = "/api/newsletter/confirm";
 const DOWNLOAD_PATH = "/api/newsletter/download";
 
-export async function handleRequest(request: Request, env: Env): Promise<Response> {
+// What the form may send to one address in 24 hours when MAIL_BUDGET is
+// bound; the same numbers as the starter's `checkMailBudget`.
+export const MAIL_BUDGET_PER_WINDOW = 3;
+export const MAIL_BUDGET_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export async function handleRequest(request: Request, env: Env, ctx?: Deferral): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === SUBSCRIBE_PATH) {
     if (request.method !== "POST") return methodNotAllowed("POST");
-    return handleSubscribe(request, env);
+    return handleSubscribe(request, env, ctx);
   }
   if (url.pathname === CONFIRM_PATH || url.pathname === DOWNLOAD_PATH) {
     if (request.method !== "GET" && request.method !== "HEAD") return methodNotAllowed("GET");
@@ -113,14 +135,47 @@ function log(level: "info" | "error", scope: string, event: string, extra: objec
 // Routes
 // ─────────────────────────────────────────────────────────────────────
 
-async function handleSubscribe(request: Request, env: Env): Promise<Response> {
+/** True when the form may send one more mail to `email`. Two limits: the
+ *  MAIL_LIMITER binding (one a minute) and, when MAIL_BUDGET is bound, three
+ *  per 24 hours. KV has no atomic increment, so two posts in the same
+ *  instant can both pass; the per-minute limiter covers that case. */
+async function mayMail(env: Env, email: string, now: number = Date.now()): Promise<boolean> {
+  if (!(await env.MAIL_LIMITER!.limit({ key: email })).success) return false;
+  if (!env.MAIL_BUDGET) return true;
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    await hmacKey(env.NEWSLETTER_TOKEN_SECRET),
+    encoder.encode(`mail-budget:${email}`),
+  );
+  const key = `mail:${b64urlEncode(new Uint8Array(mac))}`;
+  let budget = { count: 0, resetAt: now + MAIL_BUDGET_WINDOW_MS };
+  try {
+    const stored = JSON.parse((await env.MAIL_BUDGET.get(key)) ?? "null") as typeof budget | null;
+    if (stored && typeof stored.count === "number" && stored.resetAt > now) budget = stored;
+  } catch {
+    // An unreadable entry counts as none.
+  }
+  if (budget.count >= MAIL_BUDGET_PER_WINDOW) return false;
+  budget.count += 1;
+  // KV refuses an expiration less than 60 seconds away.
+  const expiration = Math.ceil(Math.max(budget.resetAt, now + 61_000) / 1000);
+  await env.MAIL_BUDGET.put(key, JSON.stringify(budget), { expiration });
+  return true;
+}
+
+async function handleSubscribe(request: Request, env: Env, ctx?: Deferral): Promise<Response> {
+  // Both limiters are required. A Worker deployed without them would mail
+  // any address as often as it is asked to, so it refuses instead.
+  if (!env.SUBSCRIBE_LIMITER || !env.MAIL_LIMITER) {
+    log("error", "subscribe", "no_rate_limiter", {
+      missing: [!env.SUBSCRIBE_LIMITER && "SUBSCRIBE_LIMITER", !env.MAIL_LIMITER && "MAIL_LIMITER"].filter(Boolean),
+    });
+    return redirect(env, "/sub/error?reason=config");
+  }
   const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  if (env.SUBSCRIBE_LIMITER) {
-    const { success } = await env.SUBSCRIBE_LIMITER.limit({ key: ip });
-    if (!success) {
-      log("info", "subscribe", "rate_limited");
-      return redirect(env, "/sub/error?reason=rate_limited");
-    }
+  if (!(await env.SUBSCRIBE_LIMITER.limit({ key: ip })).success) {
+    log("info", "subscribe", "rate_limited");
+    return redirect(env, "/sub/error?reason=rate_limited");
   }
 
   let form: FormData;
@@ -152,29 +207,48 @@ async function handleSubscribe(request: Request, env: Env): Promise<Response> {
     }
   }
 
+  let state: SignupState;
   try {
-    const state = await signupState(env, email);
-    // A disabled or blocklisted address gets no mail; same page as a send.
+    state = await signupState(env, email);
+  } catch (err) {
+    log("error", "subscribe", "lookup_failed", { message: (err as Error).message });
+    return redirect(env, "/sub/error?reason=send_failed");
+  }
+
+  // From here on every address gets the same page at the same moment, and
+  // the mail goes out after the answer. Whether the address is new,
+  // waiting, confirmed, suppressed or over its mail limit shows only in
+  // the inbox and in the log, never in the response or in how long it
+  // took. The price: a failed send is logged, not shown to the reader.
+  const send = sendForState(env, email, state, magnet);
+  if (ctx) ctx.waitUntil(send);
+  else await send;
+  return redirect(env, "/sub/check-email");
+}
+
+/** The mail a valid signup leads to, if any. Never throws. */
+async function sendForState(env: Env, email: string, state: SignupState, magnet: Magnet | undefined): Promise<void> {
+  try {
+    // A disabled or blocklisted address gets no mail.
     if (state === "suppressed") {
       log("info", "subscribe", "suppressed");
-      return redirect(env, "/sub/check-email");
+      return;
     }
-    if (state === "confirmed") {
+    // A confirmed member with no download to send needs no mail at all.
+    if (state === "confirmed" && !magnet) {
       log("info", "subscribe", "already_subscribed");
-      // A confirmed member who asks for a download gets it at once; the
-      // address is proven. Same page either way, so nothing is revealed.
-      // A limiter key per address caps how often the form mails one inbox,
-      // whatever IPs the posts come from.
-      if (magnet) {
-        if (env.SUBSCRIBE_LIMITER && !(await env.SUBSCRIBE_LIMITER.limit({ key: `mail:${email}` })).success) {
-          log("info", "subscribe", "delivery_rate_limited", { magnet: magnet.key });
-          return redirect(env, "/sub/check-email");
-        }
-        if (!(await deliverMagnet(env, email, magnet, "subscribe"))) {
-          return redirect(env, "/sub/error?reason=send_failed");
-        }
-      }
-      return redirect(env, "/sub/check-email");
+      return;
+    }
+    if (!(await mayMail(env, email))) {
+      log("info", "subscribe", "address_rate_limited");
+      return;
+    }
+    // A confirmed member who asks for a download gets it at once; the
+    // address is proven.
+    if (state === "confirmed" && magnet) {
+      log("info", "subscribe", "already_subscribed");
+      await deliverMagnet(env, email, magnet, "subscribe");
+      return;
     }
     const token = await mintConfirmToken(env.NEWSLETTER_TOKEN_SECRET, email, { magnet: magnet?.key });
     const confirmUrl = `${trimSlash(env.API_URL)}${CONFIRM_PATH}?token=${encodeURIComponent(token)}`;
@@ -186,13 +260,10 @@ async function handleSubscribe(request: Request, env: Env): Promise<Response> {
       html: renderConfirmationHtml({ confirmUrl, siteName: env.SITE_NAME }),
       external: state === "new",
     });
+    log("info", "subscribe", "confirmation_sent", magnet ? { magnet: magnet.key } : {});
   } catch (err) {
     log("error", "subscribe", "send_confirmation_failed", { message: (err as Error).message });
-    return redirect(env, "/sub/error?reason=send_failed");
   }
-
-  log("info", "subscribe", "confirmation_sent", magnet ? { magnet: magnet.key } : {});
-  return redirect(env, "/sub/check-email");
 }
 
 async function handleConfirm(url: URL, env: Env): Promise<Response> {
@@ -585,7 +656,9 @@ async function createSubscriber(env: Env, email: string, listIds: number[]): Pro
  * `confirmSubscription` creates a new address on the list instead, which
  * list permission allows.
  */
-async function signupState(env: Env, email: string): Promise<"new" | "known" | "confirmed" | "suppressed"> {
+type SignupState = "new" | "known" | "confirmed" | "suppressed";
+
+async function signupState(env: Env, email: string): Promise<SignupState> {
   const existing = await findSubscriber(env, email);
   if (!existing) return "new";
   if (existing.status !== "enabled") return "suppressed";

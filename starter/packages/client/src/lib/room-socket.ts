@@ -1,5 +1,10 @@
 import type { ClientToServerMessage, ServerToClientMessage } from "@starter/shared";
 
+// Same number as ROOM_FORBIDDEN_CLOSE_CODE in @starter/shared, which this
+// file imports types from only: a value import would pull the protocol's
+// zod schemas into the client bundle.
+const ROOM_FORBIDDEN_CLOSE_CODE = 4403;
+
 type SocketFactory = (url: string) => WebSocket;
 
 /** Browser cookies authenticate the upgrade on the API host. */
@@ -164,7 +169,16 @@ export class RoomSocket {
           });
       }
     };
-    socket.onclose = () => this.replace(socket);
+    socket.onclose = (event) => {
+      // The server refused this account for this room. Asking again gets
+      // the same answer, so stop instead of reconnecting forever.
+      if (event?.code === ROOM_FORBIDDEN_CLOSE_CODE && this.socket === socket) {
+        this.stop();
+        deliver({ type: "error", code: "ROOM_FORBIDDEN", message: "You cannot join this room" });
+        return;
+      }
+      this.replace(socket);
+    };
     socket.onerror = () => this.replace(socket);
   }
 }

@@ -22,6 +22,19 @@ At capacity, new identities receive the existing 429 response until space is
 available; active entries are never evicted to admit new identities. Idle
 processes retain at most the same bounded map, without a timer.
 
+The form also sends at most three emails to one address per 24 hours
+(`checkMailBudget` in `subscribe.ts`), counting confirmation and download
+emails together and whatever client sent the request. A request over that
+budget gets the same `{ ok: true }` answer and no email. The map holds at
+most 50,000 addresses, in memory only; when it is full of live entries, new
+addresses get no email until one expires.
+
+The subscribe route answers `{ ok: true }` before it sends anything, for
+every valid address. A failed send is logged
+(`newsletter.subscribe` / `send_confirmation_failed`), not reported to the
+form: an answer that differed by outcome, or arrived later for some
+addresses, would tell a stranger who is on the list.
+
 Limits reset on process restart and are independent across workers. This is
 not a fleet-wide email quota. Shared-store accounting and edge policy validation
 require a separate deployment decision. Existing honeypot and double opt-in

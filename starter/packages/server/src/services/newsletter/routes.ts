@@ -2,7 +2,10 @@
  * Newsletter Express routes — registered by `registerNewsletterRoutes`
  * from `app.ts`. Strip the call (and this file) to disable.
  *
- *   POST /api/newsletter/subscribe   — rate-limited; mints confirm token + emails it
+ *   POST /api/newsletter/subscribe   — rate-limited; mints confirm token + emails it.
+ *                                      Answers `{ ok: true }` for every valid address,
+ *                                      after the same work, so the form cannot be used
+ *                                      to find out who is on the list.
  *   GET  /api/newsletter/confirm     — verifies token + puts the address on the list
  *   GET  /api/newsletter/download    — verifies a lead-magnet token + redirects to the file
  *
@@ -16,7 +19,7 @@ import { createNewsletterClientIp } from "./client-ip.js";
 import type { SignupState } from "./listmonk.js";
 import { getMagnet, type Magnet, magnetDownloadUrl, sendMagnetEmail } from "./magnets.js";
 import {
-  checkDeliveryCooldown,
+  checkMailBudget,
   checkRateLimit,
   confirmSubscription,
   mintConfirmToken,
@@ -69,6 +72,21 @@ async function deliverMagnet(to: string, magnet: Magnet, via: "confirm" | "subsc
   }
   log("info", "delivery", "delivery_sent", { magnet: magnet.key, via });
   return true;
+}
+
+// Mail the subscribe route sends after it has answered. Tests wait on it.
+const pendingSends = new Set<Promise<void>>();
+
+function sendInBackground(work: () => Promise<void>): void {
+  const pending = work()
+    .catch(() => undefined)
+    .finally(() => pendingSends.delete(pending));
+  pendingSends.add(pending);
+}
+
+/** Tests only: resolves once every mail the route started has finished. */
+export async function _sendsSettled(): Promise<void> {
+  while (pendingSends.size > 0) await Promise.all([...pendingSends]);
 }
 
 export function registerNewsletterRoutes(app: Express): void {
@@ -138,43 +156,6 @@ export function registerNewsletterRoutes(app: Express): void {
       return;
     }
 
-    // A disabled or blocklisted address gets no mail. The form answers
-    // as if a confirmation went out.
-    if (state === "suppressed") {
-      log("info", "subscribe", "suppressed", { ip });
-      res.json({ ok: true });
-      return;
-    }
-
-    // Short-circuit confirmed members — no point sending another
-    // confirmation email or re-issuing a token that does nothing. The
-    // form uses `alreadySubscribed` to swap the success message. A
-    // confirmed member who asks for a download gets it straight away:
-    // the address is already proven, and the form stays the way to get
-    // a fresh link once an old one expires.
-    if (state === "confirmed") {
-      log("info", "subscribe", "already_subscribed", { ip });
-      if (magnet) {
-        // Sent within the last 15 minutes: say so, send nothing new.
-        if (!checkDeliveryCooldown(email, magnet.key)) {
-          log("info", "delivery", "cooldown", { magnet: magnet.key });
-          res.json({ ok: true, alreadySubscribed: true, delivered: true });
-          return;
-        }
-        if (!(await deliverMagnet(email, magnet, "subscribe"))) {
-          res.status(502).json({
-            error: "send_failed",
-            message: "Could not send the download email. Please try again.",
-          });
-          return;
-        }
-        res.json({ ok: true, alreadySubscribed: true, delivered: true });
-        return;
-      }
-      res.json({ ok: true, alreadySubscribed: true });
-      return;
-    }
-
     const api = apiUrl();
     if (!api) {
       log("error", "subscribe", "no_api_url");
@@ -185,30 +166,59 @@ export function registerNewsletterRoutes(app: Express): void {
       return;
     }
 
-    const token = mintConfirmToken(email, { magnet: magnet?.key });
-    const confirmUrl = `${api}/api/newsletter/confirm?token=${encodeURIComponent(token)}`;
+    // From here on every address gets the same answer at the same moment:
+    // `{ ok: true }`, before any mail is sent. Whether the address is new,
+    // waiting, confirmed, suppressed or over its mail budget shows only in
+    // the inbox and in the log, never in the response or in how long it
+    // took. The price: a failed send is logged, not reported to the form.
+    res.json({ ok: true });
 
-    try {
-      await sendConfirmationEmail({
-        to: email,
-        confirmUrl,
-        siteName: siteName(),
-        newAddress: state === "new",
-      });
-    } catch (err) {
-      log("error", "subscribe", "send_confirmation_failed", {
-        ip,
-        message: (err as Error).message,
-      });
-      res.status(502).json({
-        error: "send_failed",
-        message: "Could not send confirmation email. Please try again.",
+    // A disabled or blocklisted address gets no mail.
+    if (state === "suppressed") {
+      log("info", "subscribe", "suppressed", { ip });
+      return;
+    }
+    // A confirmed member with no download to send needs no mail at all.
+    if (state === "confirmed" && !magnet) {
+      log("info", "subscribe", "already_subscribed", { ip });
+      return;
+    }
+    // At most three mails per address per day, whatever IPs ask.
+    if (!checkMailBudget(email)) {
+      log("info", "subscribe", "address_rate_limited", { ip });
+      return;
+    }
+
+    // A confirmed member who asks for a download gets it straight away:
+    // the address is already proven, and the form stays the way to get a
+    // fresh link once an old one expires.
+    if (state === "confirmed" && magnet) {
+      log("info", "subscribe", "already_subscribed", { ip });
+      sendInBackground(async () => {
+        await deliverMagnet(email, magnet, "subscribe");
       });
       return;
     }
 
-    log("info", "subscribe", "confirmation_sent", { ip });
-    res.json({ ok: true });
+    const token = mintConfirmToken(email, { magnet: magnet?.key });
+    const confirmUrl = `${api}/api/newsletter/confirm?token=${encodeURIComponent(token)}`;
+    sendInBackground(async () => {
+      try {
+        await sendConfirmationEmail({
+          to: email,
+          confirmUrl,
+          siteName: siteName(),
+          newAddress: state === "new",
+        });
+      } catch (err) {
+        log("error", "subscribe", "send_confirmation_failed", {
+          ip,
+          message: (err as Error).message,
+        });
+        return;
+      }
+      log("info", "subscribe", "confirmation_sent", { ip });
+    });
   });
 
   // GET /api/newsletter/confirm

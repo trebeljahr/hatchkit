@@ -34,11 +34,19 @@
   // Only when magnets.json has an `object` magnet: the bucket the
   // download route streams it from.
   // "r2_buckets": [{ "binding": "MAGNETS", "bucket_name": "PROJECT-assets" }],
-  // Five subscribe posts per minute per client IP. namespace_id is any
-  // integer not used by another rate limiter in the account.
+  // Both limiters are required; the Worker refuses the form without them.
+  // SUBSCRIBE_LIMITER: five subscribe posts per minute per client IP.
+  // MAIL_LIMITER: one mail per minute to one address, whatever IP asks.
+  // namespace_id is any integer not used by another rate limiter in the
+  // account.
   "ratelimits": [
-    { "name": "SUBSCRIBE_LIMITER", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } }
+    { "name": "SUBSCRIBE_LIMITER", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } },
+    { "name": "MAIL_LIMITER", "namespace_id": "1002", "simple": { "limit": 1, "period": 60 } }
   ],
+  // Optional daily cap: at most three mails per address per 24 hours.
+  // `pnpm exec wrangler kv namespace create MAIL_BUDGET` prints the id.
+  // The keys are HMACs of the address; the address itself is never stored.
+  // "kv_namespaces": [{ "binding": "MAIL_BUDGET", "id": "<id>" }],
   // Keep our own JSON log lines (no address, no IP) but not Cloudflare's
   // per-request invocation logs, which would store client IPs and the
   // confirm and download links.

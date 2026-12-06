@@ -73,6 +73,12 @@ nothing records where a person signed up or which file they asked for.
 Keep it that way, and never call `PUT /api/subscribers/:id`: it would
 delete the address from every other project's list.
 
+The subscribe route answers `{ ok: true }` for every valid address,
+before it sends anything, and the form shows one message. Keep both that
+way: a different answer, or a later one, for an address that is already
+subscribed tells a stranger who is on the list. The form sends one address
+at most three emails per 24 hours (`checkMailBudget`).
+
 There is no cleanup of never-confirmed signups, because there is nothing
 to clean: an address that never clicks has no Listmonk record. (The old
 daily cleanup could not delete anyway: Listmonk refuses a project user's
@@ -841,7 +847,9 @@ match — a file:// shell cannot be fixed from the server side.
   retarget.
 <!-- hatchkit:endif -->
 - No `rewrites()`, no `middleware.ts`, no server components with runtime
-  data. Dynamic routes need `generateStaticParams`.
+  data. Dynamic routes need `generateStaticParams`. `src/proxy.ts` (the
+  Content-Security-Policy header) never runs in an export; the build prints
+  a warning about it and carries on.
 - Next `<Image>` uses the default loader only because `images.unoptimized`
   is set in `next.config.ts`.
 <!-- hatchkit:endif -->
@@ -1294,6 +1302,50 @@ packages/shared/src/
   schemas.ts    — Zod validation schemas
 ```
 
+<!-- hatchkit:if client -->
+## Content-Security-Policy (web client)
+
+`packages/client/csp.mjs` builds the policy; read its header first.
+
+- **Never add `'unsafe-inline'` to `script-src`.** Next's inline scripts are
+  allowed by hash (prerendered pages) or by nonce (pages rendered per
+  request). `pnpm run build` is `next build && node scripts/csp-hashes.mjs`:
+  the second step reads the built HTML and records each page's hashes. A
+  bare `next build` ships pages whose own scripts are refused.
+- **Three ways it is delivered.** The Next server (`next dev`, the
+  standalone image): `src/proxy.ts` sends the header, with
+  `.next/csp-hashes.json` for prerendered pages. A web export (`out`): a
+  `<meta http-equiv>` tag in each page, plus a `/*` block in `out/_headers`
+  when `public/_headers` exists (Cloudflare Workers static assets) for
+  `frame-ancestors`, `nosniff` and `Referrer-Policy`, which a meta tag
+  cannot carry. `out-desktop` and `out-mobile` are not touched.
+- **A new origin goes into `EXTRA` in `csp.mjs`**, per directive. The API,
+  the WebSocket, Plausible and the error-report host come from the
+  `NEXT_PUBLIC_*` values the app already reads. `src/proxy.ts` reads those
+  as literal `process.env.NEXT_PUBLIC_X`, because Next inlines only that
+  spelling and a running container has none of them set.
+- An inline `<script>` of your own on a page rendered per request needs
+  `nonce={(await headers()).get("x-nonce") ?? undefined}`. On a prerendered
+  page it needs nothing: the build step hashes it.
+- A blocked request shows in the browser console as a CSP violation, in
+  development too. Check there before widening the policy.
+<!-- hatchkit:endif -->
+<!-- hatchkit:if websocket -->
+## Room WebSocket access
+
+- **A signed-in account joins only the rooms `ws/room-access.ts` allows.**
+  By default: `user:<own id>` and `public:<name>`. Every other room id is
+  refused until the app registers its rule with `setRoomAccess()` at
+  startup. A rule that throws refuses.
+- Every join passes that rule, from the upgrade URL (`?roomId=`) and from a
+  `join-room` frame. Never call `roomManager.join()` from a new code path
+  without `canJoinRoom()` first.
+- The rule runs at join time only. When an account loses access, close its
+  sockets, and keep the room's data behind the same rule over HTTP.
+- Frames are parsed with `clientToServerMessageSchema`
+  (`packages/shared/src/protocol.ts`); a new frame type is added there
+  first. The server caps a frame at `MAX_ROOM_FRAME_BYTES` (16 KiB).
+<!-- hatchkit:endif -->
 <!-- hatchkit:if server -->
 ## Critical Middleware Ordering (Express)
 

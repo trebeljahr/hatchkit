@@ -29,10 +29,14 @@ import express from "express";
 
 import { describeListTarget, findSubscriber, resolveListId, sendCampaign } from "../services/newsletter/listmonk.js";
 import { _setMagnetsForTests, parseMagnets } from "../services/newsletter/magnets.js";
-import { registerNewsletterRoutes } from "../services/newsletter/routes.js";
+import { _sendsSettled, registerNewsletterRoutes } from "../services/newsletter/routes.js";
 import {
+  _resetIpLimitOnly,
   _resetRateLimit,
+  checkMailBudget,
   DOWNLOAD_TOKEN_TTL_MS,
+  MAIL_BUDGET_PER_WINDOW,
+  MAIL_BUDGET_WINDOW_MS,
   mintConfirmToken,
   mintDownloadToken,
   verifyConfirmToken,
@@ -203,12 +207,16 @@ afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
-function subscribe(email: string): Promise<Response> {
-  return realFetch(`${base}/api/newsletter/subscribe`, {
+// The route answers before it sends mail, so wait for the send too: the
+// tests below read what reached Listmonk.
+async function subscribe(email: string): Promise<Response> {
+  const res = await realFetch(`${base}/api/newsletter/subscribe`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ email }),
   });
+  await _sendsSettled();
+  return res;
 }
 
 function confirm(email: string): Promise<Response> {
@@ -267,8 +275,52 @@ describe("POST /api/newsletter/subscribe", () => {
 
     const res = await subscribe("done@example.com");
 
-    assert.deepEqual(await res.json(), { ok: true, alreadySubscribed: true });
+    assert.deepEqual(await res.json(), { ok: true });
     assert.deepEqual(lm.calls(), []);
+  });
+
+  test("the answer is the same whether or not the address is on the list", async () => {
+    fakeListmonk([
+      existing("done@example.com", [{ id: LIST_ID, subscription_status: "confirmed" }]),
+      existing("waiting@example.com", [{ id: LIST_ID, subscription_status: "unconfirmed" }]),
+      { ...existing("off@example.com", []), status: "disabled" },
+    ]);
+
+    const answers: string[] = [];
+    for (const email of ["new@example.com", "waiting@example.com", "done@example.com", "off@example.com"]) {
+      const res = await subscribe(email);
+      answers.push(`${res.status} ${await res.text()}`);
+    }
+
+    assert.deepEqual([...new Set(answers)], ['200 {"ok":true}']);
+  });
+
+  test("the form sends one address at most three mails a day, and still answers ok", async () => {
+    const lm = fakeListmonk();
+
+    // Each post comes from its own client, so only the address limit applies.
+    for (let i = 0; i < MAIL_BUDGET_PER_WINDOW + 2; i++) {
+      _resetIpLimitOnly();
+      const res = await subscribe("victim@example.com");
+      assert.deepEqual(await res.json(), { ok: true });
+    }
+    assert.equal(lm.txs().length, MAIL_BUDGET_PER_WINDOW);
+
+    // Another address is not affected.
+    _resetIpLimitOnly();
+    await subscribe("other@example.com");
+    assert.equal(lm.txs().length, MAIL_BUDGET_PER_WINDOW + 1);
+  });
+
+  test("the mail budget counts per address and comes back after 24 hours", () => {
+    const start = 1_000_000;
+    for (let i = 0; i < MAIL_BUDGET_PER_WINDOW; i++) {
+      assert.equal(checkMailBudget("a@example.com", start + i), true);
+    }
+    assert.equal(checkMailBudget("a@example.com", start + 10), false);
+    assert.equal(checkMailBudget("b@example.com", start + 10), true);
+    assert.equal(checkMailBudget("a@example.com", start + MAIL_BUDGET_WINDOW_MS - 1), false);
+    assert.equal(checkMailBudget("a@example.com", start + MAIL_BUDGET_WINDOW_MS), true);
   });
 
   test("sends the confirmation from LISTMONK_FROM", async () => {
@@ -586,12 +638,14 @@ const MAGNETS = {
   "reading-list": { title: "Reading list", url: "https://files.example.test/reading-list.pdf" },
 };
 
-function post(body: object): Promise<Response> {
-  return realFetch(`${base}/api/newsletter/subscribe`, {
+async function post(body: object): Promise<Response> {
+  const res = await realFetch(`${base}/api/newsletter/subscribe`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+  await _sendsSettled();
+  return res;
 }
 
 /** The first link in an email Listmonk was asked to send. */
@@ -703,19 +757,21 @@ describe("lead magnets", () => {
 
     const res = await post({ email: "done@example.com", magnet: "reading-list" });
 
-    assert.deepEqual(await res.json(), { ok: true, alreadySubscribed: true, delivered: true });
+    assert.deepEqual(await res.json(), { ok: true });
     assert.deepEqual(lm.calls(), ["POST /api/tx"]);
     assert.equal(new URL(linkIn(lm.txs()[0])).pathname, "/api/newsletter/download");
   });
 
-  test("the form mails a confirmed subscriber one download per magnet per 15 minutes", async () => {
+  test("downloads for a confirmed subscriber count against the same mail budget", async () => {
     const lm = fakeListmonk([existing("done@example.com", [{ id: LIST_ID, subscription_status: "confirmed" }])]);
 
-    await post({ email: "done@example.com", magnet: "reading-list" });
-    const again = await post({ email: "done@example.com", magnet: "reading-list" });
+    for (let i = 0; i < MAIL_BUDGET_PER_WINDOW + 1; i++) {
+      _resetIpLimitOnly();
+      const res = await post({ email: "done@example.com", magnet: "reading-list" });
+      assert.deepEqual(await res.json(), { ok: true });
+    }
 
-    assert.deepEqual(await again.json(), { ok: true, alreadySubscribed: true, delivered: true });
-    assert.equal(lm.txs().length, 1);
+    assert.equal(lm.txs().length, MAIL_BUDGET_PER_WINDOW);
   });
 
   test("a second click on the confirm link sends no second download", async () => {

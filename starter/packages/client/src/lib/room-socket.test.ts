@@ -5,7 +5,7 @@ class FakeSocket {
   readyState = 0;
   sent: string[] = [];
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event?: { code: number }) => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   close(): void {
@@ -215,4 +215,18 @@ test("replacing a connection aborts its obsolete snapshot fetch", async () => {
   expect(signal.aborted).toBe(false);
   sockets[0].close();
   expect(signal.aborted).toBe(true);
+});
+
+test("a refused room stops reconnecting and reports the refusal", () => {
+  const { sockets, messages } = fixture();
+  sockets[0].open();
+  sockets[0].readyState = 3;
+  sockets[0].onclose?.({ code: 4403 });
+  vi.advanceTimersByTime(60_000);
+  expect(sockets).toHaveLength(1);
+  expect(messages).toHaveBeenCalledWith({
+    type: "error",
+    code: "ROOM_FORBIDDEN",
+    message: "You cannot join this room",
+  });
 });

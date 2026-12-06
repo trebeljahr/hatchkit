@@ -240,7 +240,7 @@ async function rpc(server, user, path, input, mutate = false) {
   return body.result.data;
 }
 function room(server, user, origin) {
-  const socket = new WebSocket(`${server.url.replace("http:", "ws:")}/ws?roomId=actual-pilot`, {
+  const socket = new WebSocket(`${server.url.replace("http:", "ws:")}/ws?roomId=public:actual-pilot`, {
     headers: { cookie: user.cookie },
     origin,
   });

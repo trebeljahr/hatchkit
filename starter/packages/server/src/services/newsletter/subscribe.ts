@@ -248,26 +248,45 @@ export function checkRateLimit(ip: string, now: number = Date.now()): boolean {
   return true;
 }
 
-// The subscribe form mails a confirmed subscriber's download without a
-// confirm step, so cap it per address as well as per IP: one email per
-// address and magnet per 15 minutes, whatever IPs the posts come from.
-// Process-local and bounded, like the IP limit above.
-const DELIVERY_COOLDOWN_MS = 15 * 60_000;
-const recentDeliveries = new Map<string, number>();
+// The form mails whatever address is typed into it, so the IP limit alone
+// lets one inbox be filled from many IPs. Cap what the form sends to ONE
+// address, whichever mail it is (confirmation or download): three per 24
+// hours. Process-local and bounded, like the IP limit above; a restart
+// resets it. The key is the address itself, kept in memory only.
+export const MAIL_BUDGET_WINDOW_MS = 24 * 60 * 60_000;
+export const MAIL_BUDGET_PER_WINDOW = 3;
+const MAIL_BUDGET_MAX_ADDRESSES = 50_000;
+const mailBudgets = new Map<string, { count: number; resetAt: number }>();
 
-export function checkDeliveryCooldown(email: string, magnet: string, now: number = Date.now()): boolean {
-  if (recentDeliveries.size >= RATE_MAX_BUCKETS) {
-    for (const [key, until] of recentDeliveries) if (until <= now) recentDeliveries.delete(key);
-    if (recentDeliveries.size >= RATE_MAX_BUCKETS) return false;
+/** True when the form may send one more mail to `email`; counts it. */
+export function checkMailBudget(email: string, now: number = Date.now()): boolean {
+  let budget = mailBudgets.get(email);
+  if (budget && budget.resetAt <= now) {
+    mailBudgets.delete(email);
+    budget = undefined;
   }
-  const key = `${email} ${magnet}`;
-  if ((recentDeliveries.get(key) ?? 0) > now) return false;
-  recentDeliveries.set(key, now + DELIVERY_COOLDOWN_MS);
+  if (!budget) {
+    if (mailBudgets.size >= MAIL_BUDGET_MAX_ADDRESSES) {
+      for (const [key, entry] of mailBudgets) if (entry.resetAt <= now) mailBudgets.delete(key);
+      // Full of live entries: send nothing rather than forget who was mailed.
+      if (mailBudgets.size >= MAIL_BUDGET_MAX_ADDRESSES) return false;
+    }
+    mailBudgets.set(email, { count: 1, resetAt: now + MAIL_BUDGET_WINDOW_MS });
+    return true;
+  }
+  if (budget.count >= MAIL_BUDGET_PER_WINDOW) return false;
+  budget.count += 1;
   return true;
 }
 
 export function _resetRateLimit(): void {
   ipBuckets.clear();
-  recentDeliveries.clear();
+  mailBudgets.clear();
+  nextSweepAt = 0;
+}
+
+/** Tests only: a new client IP's worth of requests, same mail budgets. */
+export function _resetIpLimitOnly(): void {
+  ipBuckets.clear();
   nextSweepAt = 0;
 }

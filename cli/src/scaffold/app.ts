@@ -389,6 +389,7 @@ async function runScaffoldSteps(
     removeIfExists(join(outputDir, "packages/client/src/lib/room-socket.ts"));
     removeIfExists(join(outputDir, "packages/client/src/lib/room-socket.test.ts"));
     removeIfExists(join(outputDir, "packages/server/src/tests/room-transport.test.ts"));
+    removeIfExists(join(outputDir, "packages/server/src/tests/room-access.test.ts"));
     const appPath = join(outputDir, "packages/server/src/app.ts");
     if (existsSync(appPath))
       rewriteFile(appPath, (content) =>

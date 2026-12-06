@@ -1,10 +1,15 @@
 import { WebSocketServer, type WebSocket } from "ws";
 import type { Server } from "http";
-import type { ClientToServerMessage } from "@starter/shared";
+import {
+  clientToServerMessageSchema,
+  MAX_ROOM_FRAME_BYTES,
+  ROOM_FORBIDDEN_CLOSE_CODE,
+} from "@starter/shared";
 // ── client-core ──────────────────────────────────────────────────
 import { SYNC_PATH } from "@starter/shared";
 // ── end client-core ──────────────────────────────────────────────
 import { authenticateUpgrade } from "./auth.js";
+import { canJoinRoom } from "./room-access.js";
 import { RoomManager } from "./rooms.js";
 import { env, getTrustedOrigins } from "../config/env.js";
 import { isRedisReady } from "../db/redis.js";
@@ -14,7 +19,9 @@ const PING_INTERVAL_MS = 10_000;
 export const roomManager = new RoomManager();
 
 export function setupWebSocket(server: Server): WebSocketServer {
-  const wss = new WebSocketServer({ noServer: true });
+  // `ws` defaults to 100 MiB per frame. A room frame is a short JSON
+  // message; a larger one closes the socket (1009) before it is buffered.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_ROOM_FRAME_BYTES });
 
   // Handle HTTP upgrade manually for path/origin validation
   server.on("upgrade", async (req, socket, head) => {
@@ -61,7 +68,7 @@ export function setupWebSocket(server: Server): WebSocketServer {
     }
 
     // Authenticate
-    let session;
+    let session: Awaited<ReturnType<typeof authenticateUpgrade>>;
     try {
       session = await authenticateUpgrade(req);
     } catch {
@@ -94,10 +101,29 @@ export function setupWebSocket(server: Server): WebSocketServer {
       });
     };
 
+    // Every join passes the access rule (room-access.ts) first. A refused
+    // join from the upgrade URL closes the socket with a code the client
+    // does not retry; a refused `join-room` frame leaves the socket in the
+    // room it was in.
+    const join = (requested: string, closeOnRefusal: boolean): void => {
+      const userId = ws.userId;
+      if (!userId) return;
+      run(async () => {
+        if (!(await canJoinRoom({ roomId: requested, userId }))) {
+          roomManager.send(ws, {
+            type: "error",
+            code: "ROOM_FORBIDDEN",
+            message: "You cannot join this room",
+          });
+          if (closeOnRefusal) ws.close(ROOM_FORBIDDEN_CLOSE_CODE, "Room access denied");
+          return;
+        }
+        await roomManager.join(requested, userId, ws.displayName ?? "Anonymous", ws);
+      });
+    };
+
     // Auto-join room if roomId provided
-    if (roomId && ws.userId) {
-      run(() => roomManager.join(roomId, ws.userId!, ws.displayName ?? "Anonymous", ws));
-    }
+    if (roomId !== null) join(roomId, true);
 
     // Ping/pong heartbeat
     let isAlive = true;
@@ -117,23 +143,25 @@ export function setupWebSocket(server: Server): WebSocketServer {
 
     // Message handling
     ws.on("message", (data) => {
+      // Nothing reaches the room manager, or another member, unless it is
+      // one of the frames the protocol defines (shared/src/protocol.ts).
+      let parsed: ReturnType<typeof clientToServerMessageSchema.safeParse>;
       try {
-        const message = JSON.parse(data.toString()) as ClientToServerMessage;
-
-        if (message.type === "join-room" && ws.userId) {
-          run(() =>
-            roomManager.join(message.roomId, ws.userId!, ws.displayName ?? "Anonymous", ws),
-          );
-        } else {
-          run(() => roomManager.handleMessage(ws, message));
-        }
+        parsed = clientToServerMessageSchema.safeParse(JSON.parse(data.toString()));
       } catch {
+        parsed = clientToServerMessageSchema.safeParse(undefined);
+      }
+      if (!parsed.success) {
         roomManager.send(ws, {
           type: "error",
           code: "INVALID_MESSAGE",
           message: "Could not parse message",
         });
+        return;
       }
+      const message = parsed.data;
+      if (message.type === "join-room") join(message.roomId, false);
+      else run(() => roomManager.handleMessage(ws, message));
     });
 
     // Cleanup on close

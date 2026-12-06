@@ -18,7 +18,9 @@
  *   3. A failed delivery still confirms and logs `delivery_failed`.
  *   4. Download tokens expire and are not interchangeable with confirm
  *      tokens.
- *   5. The form mails one inbox at the limiter's rate.
+ *   5. The form mails one inbox at the limiter's rate, and at most three
+ *      times a day with the KV budget; it refuses to run without its
+ *      limiters; every valid address gets the same redirect.
  *
  * Run: `pnpm test` (via the script in cli/package.json).
  */
@@ -148,7 +150,10 @@ function fakeListmonk(seed: FakeSubscriber[] = [], opts: { failTx?: boolean } = 
   };
 }
 
+const allow = { limit: async () => ({ success: true }) };
 const env: Env = {
+  SUBSCRIBE_LIMITER: allow,
+  MAIL_LIMITER: allow,
   LISTMONK_URL: LISTMONK,
   LISTMONK_API_USER: "project",
   LISTMONK_API_TOKEN: "token",
@@ -425,38 +430,115 @@ await test("magnets.json entries are checked one by one", () => {
   assert.equal(problems.length, 3);
 });
 
-await test("the form mails a confirmed inbox only while the per-address limiter allows", async () => {
-  const lm = fakeListmonk([
-    {
-      id: 42,
-      email: "done@example.com",
-      name: "done@example.com",
-      status: "enabled",
-      lists: [{ id: LIST_ID, subscription_status: "confirmed" }],
-    },
-  ]);
+const CONFIRMED = {
+  id: 42,
+  email: "done@example.com",
+  name: "done@example.com",
+  status: "enabled",
+  lists: [{ id: LIST_ID, subscription_status: "confirmed" }],
+};
+
+await test("the form mails an inbox only while the per-address limiter allows", async () => {
+  const lm = fakeListmonk([CONFIRMED]);
   const keys: string[] = [];
   const limited: Env = {
     ...env,
     SUBSCRIBE_LIMITER: {
       async limit({ key }) {
-        keys.push(key);
-        return { success: !key.startsWith("mail:") };
+        keys.push(`ip ${key}`);
+        return { success: true };
+      },
+    },
+    MAIL_LIMITER: {
+      async limit({ key }) {
+        keys.push(`mail ${key}`);
+        return { success: false };
       },
     },
   };
   await quietly(async () => {
-    const res = await handleRequest(
-      new Request(`${SITE}/api/newsletter/subscribe`, {
-        method: "POST",
-        body: new URLSearchParams({ email: "done@example.com", magnet: "reading-list" }),
-      }),
-      limited,
-    );
-    assert.equal(location(res), `${SITE}/sub/check-email`);
+    for (const fields of [
+      { email: "done@example.com", magnet: "reading-list" },
+      // A confirmation mail is limited the same way as a download mail.
+      { email: "new@example.com" },
+    ]) {
+      const res = await handleRequest(
+        new Request(`${SITE}/api/newsletter/subscribe`, { method: "POST", body: new URLSearchParams(fields) }),
+        limited,
+      );
+      assert.equal(location(res), `${SITE}/sub/check-email`);
+    }
   });
-  assert.deepEqual(keys, ["unknown", "mail:done@example.com"]);
+  assert.deepEqual(keys, ["ip unknown", "mail done@example.com", "ip unknown", "mail new@example.com"]);
   assert.deepEqual(lm.txs(), []);
+});
+
+await test("with the KV budget one address gets three mails a day, under a key that is not the address", async () => {
+  const lm = fakeListmonk();
+  const store = new Map<string, { value: string; expiration: number }>();
+  const budgeted: Env = {
+    ...env,
+    MAIL_BUDGET: {
+      get: async (key) => store.get(key)?.value ?? null,
+      put: async (key, value, { expiration }) => void store.set(key, { value, expiration }),
+    },
+  };
+  const send = (email: string) =>
+    handleRequest(
+      new Request(`${SITE}/api/newsletter/subscribe`, { method: "POST", body: new URLSearchParams({ email }) }),
+      budgeted,
+    );
+  await quietly(async () => {
+    for (let i = 0; i < 5; i++) assert.equal(location(await send("victim@example.com")), `${SITE}/sub/check-email`);
+    assert.equal(lm.txs().length, 3);
+    await send("other@example.com");
+    assert.equal(lm.txs().length, 4);
+  });
+  assert.equal(store.size, 2);
+  for (const [key, entry] of store) {
+    assert.equal(/victim|other|example/.test(key), false);
+    assert.ok(entry.expiration > Date.now() / 1000 + 60);
+    assert.ok(entry.expiration <= Date.now() / 1000 + 24 * 60 * 60 + 1);
+  }
+});
+
+await test("without both limiters the form refuses and sends nothing", async () => {
+  const lm = fakeListmonk();
+  for (const missing of ["SUBSCRIBE_LIMITER", "MAIL_LIMITER"] as const) {
+    const { result: res, errors } = await quietly(() =>
+      handleRequest(
+        new Request(`${SITE}/api/newsletter/subscribe`, {
+          method: "POST",
+          body: new URLSearchParams({ email: "new@example.com" }),
+        }),
+        { ...env, [missing]: undefined },
+      ),
+    );
+    assert.equal(location(res), `${SITE}/sub/error?reason=config`);
+    assert.ok(errors.some((line) => line.includes("no_rate_limiter") && line.includes(missing)));
+  }
+  assert.deepEqual(lm.calls(), []);
+});
+
+await test("the answer comes before the mail, and is the same for every kind of address", async () => {
+  const lm = fakeListmonk([CONFIRMED, { ...CONFIRMED, id: 43, email: "off@example.com", status: "blocklisted", lists: [] }]);
+  await quietly(async () => {
+    const answers = new Set<string>();
+    for (const email of ["new@example.com", "done@example.com", "off@example.com"]) {
+      const deferred: Promise<unknown>[] = [];
+      const res = await handleRequest(
+        new Request(`${SITE}/api/newsletter/subscribe`, { method: "POST", body: new URLSearchParams({ email }) }),
+        env,
+        { waitUntil: (promise) => void deferred.push(promise) },
+      );
+      answers.add(`${res.status} ${location(res)}`);
+      // The send was handed to the runtime, not awaited by the response.
+      assert.equal(deferred.length, 1, email);
+      await Promise.all(deferred);
+    }
+    assert.deepEqual([...answers], [`303 ${SITE}/sub/check-email`]);
+  });
+  assert.equal(lm.txs().length, 1);
 });
 
 const failed = Object.entries(results).filter(([, ok]) => !ok);

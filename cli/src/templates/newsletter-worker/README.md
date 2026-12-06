@@ -18,6 +18,25 @@ the site's repo as `workers/newsletter/` and fill in `wrangler.jsonc`.
 Errors redirect to `/sub/error?reason=…`. The site serves the `/sub/*`
 pages as static files: `check-email`, `confirmed` and `error`.
 
+## What the form reveals, and how much it mails
+
+Every valid address gets the same redirect to `/sub/check-email`, and the
+mail goes out after the response. The page must not say more than the
+Worker knows: "If this address is new, the email has a confirmation link.
+If you are already subscribed, we send nothing." A failed send is logged
+(`newsletter.subscribe` / `send_confirmation_failed`), not shown.
+
+Two rate limiters are required (`wrangler.jsonc` → `ratelimits`); without
+either the form redirects to `/sub/error?reason=config` and logs
+`no_rate_limiter`:
+
+- `SUBSCRIBE_LIMITER`: five posts a minute per client IP.
+- `MAIL_LIMITER`: one mail a minute to one address, whatever IP asks.
+
+Bind the optional KV namespace `MAIL_BUDGET` to also cap one address at
+three mails per 24 hours. Without it the per-minute limit is the only
+limit per address.
+
 ## Direct downloads
 
 Link to `/api/newsletter/download?key=wallpapers` for a configured entry. The file is available immediately, without email, membership or a signed token. Put any optional newsletter signup after that link. Existing signed email links continue to work.

@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { NextConfig } from "next";
+import { STATIC_SECURITY_HEADERS } from "./csp.mjs";
 
 const isDev = process.env.NODE_ENV === "development";
 const isExport = process.env.NEXT_FILE_EXPORT === "1";
@@ -80,6 +81,17 @@ const nextConfig: NextConfig = {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
+  // Headers for every response of the Next server. The Content-Security-
+  // Policy is not here: it differs per page, so src/proxy.ts sends it. A
+  // static export ignores this block; scripts/csp-hashes.mjs covers it.
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: STATIC_SECURITY_HEADERS.map(([key, value]) => ({ key, value })),
+      },
+    ];
+  },
   // Proxy API and WS requests to Express server in development
   async rewrites() {
     const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:5000";

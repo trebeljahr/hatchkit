@@ -139,6 +139,8 @@ export function revokeSyncSockets(userId: string): number {
 export function setupSyncFeed(server: Server): WebSocketServer {
   const wss = new WebSocketServer({
     noServer: true,
+    // The feed never reads a frame, so nothing a client sends needs room.
+    maxPayload: 1024,
     /**
      * A browser closes the socket unless the server echoes back one of the
      * subprotocols it offered. Echo the `bearer.<token>` carrier and refuse
