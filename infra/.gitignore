@@ -43,3 +43,7 @@ stacks/*.env
 # claude code
 .claude/settings.local.json
 .claude/worktrees/
+
+# The CLI build copies Cloudflare's pinned ranges here for the published
+# bundle. The one tracked copy is cli/src/templates/update-watch/.
+terraform/modules/cloudflare-ips/cloudflare-ips.json

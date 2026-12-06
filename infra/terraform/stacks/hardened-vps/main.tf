@@ -3,7 +3,8 @@
 # WHAT THIS FILE DOES:
 # 1. Configures the Hetzner Cloud provider
 # 2. Creates an SSH key in Hetzner Cloud
-# 3. Creates a firewall allowing only SSH (22), HTTP (80), HTTPS (443)
+# 3. Creates a firewall for SSH (22), HTTP (80), HTTPS (443), each from the
+#    sources you name
 # 4. Creates the server with hardened cloud-init for first-boot security
 #
 # HOW TO RUN:
@@ -55,15 +56,25 @@ locals {
 # before it reaches your VM. This is your first line of defense.
 # See docs/hardening-guide.md section 1.3 for details.
 
+# Cloudflare's ranges come from the snapshot `hatchkit host updates` checks
+# against Cloudflare's live list (modules/cloudflare-ips).
+module "cloudflare_ips" {
+  source = "../../modules/cloudflare-ips"
+}
+
+locals {
+  http_source_ips = var.http_source_ips != null ? var.http_source_ips : (
+    var.cloudflare_proxied ? module.cloudflare_ips.cidrs : ["0.0.0.0/0", "::/0"]
+  )
+}
+
 resource "hcloud_firewall" "hardened" {
   count = var.firewall_enabled ? 1 : 0
   name  = "${var.server_name}-fw"
 
-  # SSH — needed for Ansible and emergency access.
-  # After Tailscale is configured, this can be restricted further via UFW
-  # (the Hetzner firewall allows it, UFW restricts to tailnet only).
-  # Narrow ssh_source_ips to your own address for the first Ansible run, and
-  # set it to [] once Tailscale SSH works to close public 22 entirely.
+  # SSH. ssh_source_ips has no default: you choose who reaches port 22.
+  # Your own address for the first Ansible run; [] once SSH over Tailscale
+  # works, which closes public 22 entirely.
   dynamic "rule" {
     for_each = length(var.ssh_source_ips) > 0 ? [1] : []
     content {
@@ -75,9 +86,9 @@ resource "hcloud_firewall" "hardened" {
     }
   }
 
-  # HTTP/HTTPS only when http_source_ips is non-empty; a box with no web
-  # service (e.g. a Telegram long-polling bot) sets it to [] and keeps
-  # 80/443 closed. Hetzner rejects a rule with an empty source list.
+  # HTTP/HTTPS only when the source list is non-empty; a box with no web
+  # service (e.g. a Telegram long-polling bot) sets http_source_ips = [] and
+  # keeps 80/443 closed. Hetzner rejects a rule with an empty source list.
 
   # Lets Tailscale peers connect directly instead of through a DERP relay.
   dynamic "rule" {
@@ -92,24 +103,24 @@ resource "hcloud_firewall" "hardened" {
   }
 
   dynamic "rule" {
-    for_each = length(var.http_source_ips) > 0 ? [1] : []
+    for_each = length(local.http_source_ips) > 0 ? [1] : []
     content {
       description = "HTTP"
       direction   = "in"
       protocol    = "tcp"
       port        = "80"
-      source_ips  = var.http_source_ips
+      source_ips  = local.http_source_ips
     }
   }
 
   dynamic "rule" {
-    for_each = length(var.http_source_ips) > 0 ? [1] : []
+    for_each = length(local.http_source_ips) > 0 ? [1] : []
     content {
       description = "HTTPS"
       direction   = "in"
       protocol    = "tcp"
       port        = "443"
-      source_ips  = var.http_source_ips
+      source_ips  = local.http_source_ips
     }
   }
 

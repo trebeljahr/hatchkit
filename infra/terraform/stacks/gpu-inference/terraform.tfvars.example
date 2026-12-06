@@ -35,6 +35,23 @@ cloudflare_proxied = true
 # --- Firewall ---
 firewall_enabled = true
 
+# Who reaches SSH (22) from the internet. Required: there is no default.
+# Your own address for the first Ansible run; [] once SSH over Tailscale
+# works. Leaving out the address you connect from locks you out of SSH
+# (the Hetzner web console still works).
+ssh_source_ips = ["203.0.113.7/32"]
+
+# 80/443 need no setting: Cloudflare's ranges when dns_provider is
+# "cloudflare" and cloudflare_proxied = true, everyone otherwise. Open them
+# to everyone if the server also answers hostnames that are not proxied:
+# http_source_ips = ["0.0.0.0/0", "::/0"]
+
+# Coolify's dashboard port (8000) is closed. Do the first setup through
+#   ssh -L 8000:localhost:8000 root@<server-ip>
+# or, if you cannot tunnel, open it to your own address only:
+# coolify_bootstrap_source_ips = ["203.0.113.7/32"]
+# coolify_bootstrapped         = true   # closes it again
+
 # --- S3 (Hetzner Object Storage) ---
 s3_enabled             = true
 s3_uploads_bucket_name = "photo3d-uploads"

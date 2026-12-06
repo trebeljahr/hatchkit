@@ -115,12 +115,13 @@ export async function runRegenInfra(opts: RegenArgs): Promise<void> {
   // is missing).
   const config = configFromManifestAndTfvars(manifest, existingTfvarsPath);
 
-  const newTfvars = generateTfvars(config);
-  const newCoolifyEnv = generateCoolifyEnv(config, {});
-
-  // Existing-content reads — null when the file doesn't yet exist so
+  // Existing-content reads — empty when the file doesn't yet exist so
   // the diff shows the file as new.
   const oldTfvars = existingTfvarsPath ? readFileSync(existingTfvarsPath, "utf-8") : "";
+  // The old file goes in so the firewall values an operator set by hand
+  // (who reaches SSH, 80/443 and Coolify's port 8000) are written back.
+  const newTfvars = generateTfvars(config, oldTfvars || undefined);
+  const newCoolifyEnv = generateCoolifyEnv(config, {});
   const coolifyEnvPath = join(monorepoRoot, "infra", "stacks", `${manifest.name}.env`);
   const oldCoolifyEnv = existsSync(coolifyEnvPath) ? readFileSync(coolifyEnvPath, "utf-8") : "";
 

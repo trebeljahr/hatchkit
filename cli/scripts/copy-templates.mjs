@@ -51,6 +51,13 @@ for (const file of files) {
   mkdirSync(dirname(destination), { recursive: true });
   cpSync(join(repo, file), destination, { dereference: true });
 }
+// The Terraform stacks lock 80/443 to Cloudflare's ranges, read from the
+// snapshot `hatchkit host updates` checks. The bundle's infra/ is copied on
+// its own at runtime, so the module there needs the file beside it.
+cpSync(
+  join(from, "update-watch", "update-watch-cloudflare.json"),
+  join(bundle, "infra", "terraform", "modules", "cloudflare-ips", "cloudflare-ips.json"),
+);
 // The paid-unlock runtime core is CLI source (tsc compiles it for `stripe
 // sync`) AND a file `hatchkit add … paid-unlock` copies verbatim into
 // projects, so its TypeScript source ships next to the compiled module.

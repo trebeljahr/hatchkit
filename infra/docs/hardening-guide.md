@@ -225,22 +225,21 @@ systemctl restart sshd
 
 | Direction | Protocol | Port | Source      | Purpose              |
 |-----------|----------|------|-------------|----------------------|
-| Inbound   | TCP      | 22   | 0.0.0.0/0  | SSH (or restrict to your IP) |
-| Inbound   | TCP      | 80   | 0.0.0.0/0  | HTTP                 |
-| Inbound   | TCP      | 443  | 0.0.0.0/0  | HTTPS                |
+| Inbound   | TCP      | 22   | your IP    | SSH (none once Tailscale SSH works) |
+| Inbound   | TCP      | 80   | 0.0.0.0/0, or Cloudflare's ranges when proxied | HTTP |
+| Inbound   | TCP      | 443  | 0.0.0.0/0, or Cloudflare's ranges when proxied | HTTPS |
 | Outbound  | TCP      | all  | 0.0.0.0/0  | Allow all outbound   |
 | Outbound  | UDP      | all  | 0.0.0.0/0  | Allow all outbound   |
 | Outbound  | ICMP     | —    | 0.0.0.0/0  | Ping, traceroute     |
 
-**What to add temporarily for Coolify bootstrap:**
+**What not to add for Coolify bootstrap:** ports 8000, 6001 and 6002. A fresh Coolify makes the first person to register on port 8000 its admin, and scanners find a new address within minutes. Reach the dashboard through an SSH tunnel instead:
 
-| Direction | Protocol | Port | Source      | Purpose              |
-|-----------|----------|------|-------------|----------------------|
-| Inbound   | TCP      | 8000 | 0.0.0.0/0  | Coolify dashboard    |
-| Inbound   | TCP      | 6001 | 0.0.0.0/0  | Coolify websocket    |
-| Inbound   | TCP      | 6002 | 0.0.0.0/0  | Coolify websocket    |
+```bash
+ssh -L 8000:localhost:8000 root@<server-ip>
+# then open http://localhost:8000
+```
 
-Remove these after Coolify is configured with a domain and HTTPS.
+If you cannot tunnel, add 8000 for your own address only (`<your-ip>/32`) and remove it after Coolify answers on its HTTPS domain. The Terraform stacks do this with `coolify_bootstrap_source_ips` and refuse `0.0.0.0/0`.
 
 **What could go wrong:**
 - **Locking yourself out of SSH:** If you remove port 22 from the Hetzner firewall, you can't SSH in. Unlike UFW, you can't fix this from inside the VM. You'd need to use Hetzner's web console or API to fix the firewall rule.
@@ -830,11 +829,11 @@ In `/etc/docker/daemon.json`:
 This breaks Docker's internal networking. Container-to-container communication stops working unless you manually configure routes. Not recommended unless you deeply understand iptables.
 
 **What could go wrong:**
-- **Coolify and Docker ports:** Coolify manages containers and publishes ports automatically. It uses Traefik as a reverse proxy, so application containers should only be exposed through Traefik (ports 80/443). But Coolify's own dashboard runs on port 8000, which Docker publishes. This is why we need the bootstrap → lockdown flow.
+- **Coolify and Docker ports:** Coolify manages containers and publishes ports automatically. It uses Traefik as a reverse proxy, so application containers should only be exposed through Traefik (ports 80/443). But Coolify's own dashboard runs on port 8000, which Docker publishes. This is why the cloud firewall has no rule for 8000 and ufw-docker is on by default.
 - **Docker Compose and port binding:** If your compose file says `ports: "8080:80"`, that's `0.0.0.0:8080`. You need `ports: "127.0.0.1:8080:80"`. Easy to forget, especially with third-party compose files.
 - **`ufw allow` vs `ufw route allow`:** Easy mistake — `ufw allow 80/tcp` only opens the INPUT chain, which Docker traffic skips. To open a Docker-published port through ufw-docker you need `ufw route allow`, which operates on the FORWARD chain.
 
-**Automation:** The `ansible/roles/ufw/` role implements Option B (ufw-docker) when `ufw_docker_mitigation: true`. Coolify's own recommendation is to also rely on your provider firewall (the Hetzner Cloud Firewall, which the `terraform/stacks/hardened-vps` stack already provisions) as the primary external layer.
+**Automation:** The `ansible/roles/ufw/` role implements Option B (ufw-docker) by default (`ufw_docker_mitigation: true`). It also installs the rules on a host that has no Docker yet, so they are in place before Coolify's installer brings Docker. `ufw_docker_allowed_ports` lists the container ports the internet may reach (80 and 443), `ufw_docker_tailnet_ports` those only the tailnet may reach. Both name the port inside the container: Coolify's dashboard is host port 8000, container port 8080. Coolify's own recommendation is to also rely on your provider firewall (the Hetzner Cloud Firewall, which the `terraform/stacks/hardened-vps` stack already provisions) as the primary external layer.
 
 > **Further reading:**
 > - [Docker and UFW security flaw (GitHub issue #690)](https://github.com/docker/for-linux/issues/690) — the canonical issue thread; hundreds of comments documenting the problem since 2019
@@ -1774,15 +1773,24 @@ Then go to Coolify's dashboard → Servers → localhost → click "Validate Ser
 
 **If you're setting up Coolify on a fresh server:** Apply the SSH hardening from section 1.2 with the `Match` block included from the start, before installing Coolify. This avoids the "it was working, now it's broken" moment.
 
-### Phase 1 — Bootstrap (ports open)
+### Phase 1 — Bootstrap (ports stay closed)
 
-During initial setup, Coolify needs:
-- **Port 8000:** Dashboard web UI (used to create admin account, configure domain, set up HTTPS)
-- **Port 6001/6002:** WebSocket connections for real-time dashboard updates
+Coolify's installer publishes:
+- **Port 8000:** Dashboard web UI (create the admin account, configure the domain, set up HTTPS)
+- **Port 6001/6002:** WebSocket connections for live dashboard updates
 
-These must be accessible from your IP to complete the initial setup.
+None of them is opened to the internet. The first person to register on a fresh Coolify becomes its admin, so an open port 8000 hands the server to whoever gets there first. Use an SSH tunnel:
 
-### Phase 2 — Lockdown (ports closed)
+```bash
+ssh -L 8000:localhost:8000 root@<server-ip>
+# then open http://localhost:8000 and create the admin account
+```
+
+The dashboard works without 6001/6002; you only lose live updates until it has its domain.
+
+With Tailscale already on the server you can use `http://<tailscale-ip>:8000` instead. ufw-docker treats tailnet traffic to a container like any other forwarded traffic, so allow it first: `ufw_docker_tailnet_ports: ["8080"]` (the dashboard's port inside its container), then `make harden`.
+
+### Phase 2 — Lockdown (check from outside)
 
 After you've:
 1. Created an admin account
@@ -1792,16 +1800,12 @@ After you've:
 Run the lockdown:
 
 ```bash
-# Via Ansible
-make lockdown STACK=node-realtime
-
-# Or manually
-ufw delete allow 8000/tcp
-ufw delete allow 6001/tcp
-ufw delete allow 6002/tcp
+make lockdown
 ```
 
-After lockdown, Coolify's dashboard is only accessible via its domain (proxied through Traefik on ports 80/443). If you have Tailscale, you can also access it via `http://<tailscale-ip>:8000`.
+It removes any `ufw allow` rule for 8000/6001/6002 left from an older setup, then connects to port 8000 from your machine and fails if it answers. An answer means neither the cloud firewall nor ufw-docker is closing the port.
+
+After lockdown, Coolify's dashboard is reachable through its domain (Traefik on 80/443), and through the SSH tunnel.
 
 ### Docker port safety with Coolify
 

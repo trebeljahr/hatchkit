@@ -1,7 +1,7 @@
 # UFW firewall role — sets default deny incoming, allows specific ports.
 # Order matters: we ALWAYS allow SSH first before enabling UFW.
 #
-# When ufw_docker_mitigation: true, we layer in chaifeng/ufw-docker — the
+# With ufw_docker_mitigation (default true) we layer in chaifeng/ufw-docker — the
 # canonical answer for "UFW + Docker actually working together" and what
 # Coolify themselves recommend (https://coolify.io/docs/knowledge-base/server/firewall).
 # The previous approach (apt install iptables-persistent + manual DOCKER-USER
@@ -99,12 +99,57 @@
     group: root
   when: ufw_docker_mitigation
 
+# ufw-docker stops with "Docker executable not found" on a host without
+# Docker, although `install` only edits /etc/ufw/after.rules and asks Docker
+# nothing. A hardened host usually gets Docker later (Coolify's installer),
+# and the rules must be there before the first container publishes a port. So
+# where Docker is missing, a stand-in `docker` answers that one start-up
+# check, for this command only, and is removed again.
+- name: Check whether Docker is installed
+  ansible.builtin.command: docker -v
+  register: ufw_docker_present
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: ufw_docker_mitigation
+
+- name: Create a directory for the stand-in docker (Docker not installed yet)
+  ansible.builtin.file:
+    path: /usr/local/lib/hatchkit-ufw-docker
+    state: directory
+    mode: "0700"
+    owner: root
+    group: root
+  changed_when: false
+  when: ufw_docker_mitigation and ufw_docker_present.rc != 0
+
+- name: Write the stand-in docker
+  ansible.builtin.copy:
+    dest: /usr/local/lib/hatchkit-ufw-docker/docker
+    content: "#!/bin/sh\nexit 0\n"
+    mode: "0700"
+    owner: root
+    group: root
+  changed_when: false
+  when: ufw_docker_mitigation and ufw_docker_present.rc != 0
+
+# The script prints its diff on stdout and "Backing up …" on stderr, and only
+# when it rewrote a rules file. The block takes effect on the reload.
 - name: Run ufw-docker install (writes block to /etc/ufw/after.rules)
   ansible.builtin.command: /usr/local/bin/ufw-docker install
+  environment:
+    PATH: "{{ ansible_facts['env']['PATH'] }}{{ ':/usr/local/lib/hatchkit-ufw-docker' if ufw_docker_present.rc != 0 else '' }}"
   register: ufw_docker_install
-  changed_when: "'After.rules has been modified' in ufw_docker_install.stdout or 'Backing up' in ufw_docker_install.stdout"
+  changed_when: "'Backing up' in ufw_docker_install.stderr"
   when: ufw_docker_mitigation
   notify: Reload UFW
+
+- name: Remove the stand-in docker
+  ansible.builtin.file:
+    path: /usr/local/lib/hatchkit-ufw-docker
+    state: absent
+  changed_when: false
+  when: ufw_docker_mitigation and ufw_docker_present.rc != 0
 
 # Force the reload to happen now, before we add route allows below.
 - name: Apply ufw-docker after.rules block immediately
@@ -117,6 +162,22 @@
   changed_when: "'Skipping adding existing rule' not in ufw_route_allow.stdout"
   loop: "{{ ufw_docker_allowed_ports }}"
   when: ufw_docker_mitigation
+
+- name: Allow forwarded traffic from the tailnet to Docker-published ports
+  ansible.builtin.command: "ufw route allow proto tcp from 100.64.0.0/10 to any port {{ item }}"
+  register: ufw_route_allow_tailnet
+  changed_when: "'Skipping adding existing rule' not in ufw_route_allow_tailnet.stdout"
+  loop: "{{ ufw_docker_tailnet_ports }}"
+  when: ufw_docker_mitigation
+
+# The block is only worth something once it is loaded. Fail here, not
+# silently, if the reload did not bring the chain up.
+- name: Verify the ufw-docker rules are loaded
+  ansible.builtin.command: iptables -S DOCKER-USER
+  register: ufw_docker_chain
+  changed_when: false
+  failed_when: "'ufw-docker-logging-deny' not in ufw_docker_chain.stdout"
+  when: ufw_docker_mitigation and not ansible_check_mode
 
 # Sanity check: confirm UFW survived. If a future packaging change ever
 # causes silent UFW removal again, this fails the playbook loudly instead

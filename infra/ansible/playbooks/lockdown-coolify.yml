@@ -77,8 +77,9 @@
           The UFW rules are removed, but port 8000 on
           {{ ansible_host | default(inventory_hostname) }} still answers from
           this machine. Docker-published ports bypass UFW. Close it in the
-          cloud firewall (Terraform: coolify_bootstrapped = true, then apply)
-          or set ufw_docker_mitigation: true and run the hardening playbook.
+          cloud firewall (Terraform: coolify_bootstrap_source_ips = [] or
+          coolify_bootstrapped = true, then apply) and run the hardening
+          playbook with ufw_docker_mitigation: true (the role's default).
           If this machine reaches the host over Tailscale, check again from
           a network outside the tailnet.
       when: (dashboard_port.msg | default('')) is search('Timeout')

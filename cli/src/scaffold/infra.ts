@@ -5,8 +5,64 @@ import { getConfig, type S3ProviderMeta } from "../config.js";
 import type { ProjectConfig } from "../prompts.js";
 import { renderString } from "../utils/template.js";
 
-/** Generate Terraform tfvars for the project. */
-export function generateTfvars(config: ProjectConfig): string {
+/** The node-realtime stack's firewall variables an operator sets by hand. */
+const FIREWALL_TFVARS = [
+  "ssh_source_ips",
+  "http_source_ips",
+  "coolify_bootstrap_source_ips",
+  "coolify_bootstrapped",
+] as const;
+
+/** Top-level `key = [ … ]` / `key = true|false` assignments, as written. */
+function firewallAssignments(tfvars: string): Map<string, string> {
+  const found = new Map<string, string>();
+  for (const key of FIREWALL_TFVARS) {
+    const m = new RegExp(`^${key}\\s*=\\s*(\\[[^\\]]*\\]|true|false)`, "m").exec(tfvars);
+    if (m) found.set(key, m[1]);
+  }
+  return found;
+}
+
+/**
+ * The firewall lines of a new-server tfvars file.
+ *
+ * A new project gets `ssh_source_ips = []`: the stack has no default for
+ * it, and the generator does not know the operator's address. A file being
+ * regenerated keeps every firewall line the operator wrote. One that
+ * predates `ssh_source_ips` had SSH open to everyone in the stack itself, so
+ * it gets that value written out: `[]` there would close port 22 on a live
+ * server on the next apply.
+ */
+function firewallTfvars(existingTfvars: string | undefined): string {
+  const kept = firewallAssignments(existingTfvars ?? "");
+  const lines: string[] = [];
+  if (kept.has("ssh_source_ips")) {
+    lines.push(`ssh_source_ips = ${kept.get("ssh_source_ips")}`);
+  } else if (existingTfvars) {
+    lines.push(
+      "# Port 22 was open to everyone before ssh_source_ips existed; kept as it was.",
+      "# Narrow it to your own address, or to [] once SSH over Tailscale works.",
+      'ssh_source_ips = ["0.0.0.0/0", "::/0"]',
+    );
+  } else {
+    lines.push(
+      "# Who reaches SSH (22) from the internet. [] is nobody: put your own",
+      '# address here (e.g. ["203.0.113.7/32"]) before the first Ansible run, and',
+      "# go back to [] once SSH over Tailscale works.",
+      "ssh_source_ips = []",
+    );
+  }
+  for (const key of FIREWALL_TFVARS.slice(1)) {
+    if (kept.has(key)) lines.push(`${key} = ${kept.get(key)}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Generate Terraform tfvars for the project. `existingTfvars` is the file
+ * being replaced (regen-infra), so hand-set firewall values survive.
+ */
+export function generateTfvars(config: ProjectConfig, existingTfvars?: string): string {
   // Avoid silent duplicate-key drop when the user's chosen subdomain
   // collides with a reserved name ("admin", "api.<sub>"). Build the map
   // iteratively and skip duplicates.
@@ -50,6 +106,7 @@ export function generateTfvars(config: ProjectConfig): string {
       s3Enabled: config.features.includes("s3") && config.s3Provider !== "existing",
       s3BucketName: `${config.name}-assets`,
       s3Location: config.serverLocation || "nbg1",
+      firewall: firewallTfvars(existingTfvars),
     });
   }
 
@@ -230,6 +287,10 @@ subdomains = {
 dns_ttl = 300
 
 firewall_enabled = true
+# 80/443 accept Cloudflare only while the records above are proxied, and
+# Coolify's dashboard port (8000) is closed: do its first setup through
+#   ssh -L 8000:localhost:8000 root@<server-ip>
+{{{firewall}}}
 
 {{#if s3Enabled}}
 s3_enabled     = true

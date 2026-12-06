@@ -87,6 +87,27 @@ resource "hcloud_ssh_key" "deploy" {
 # BEFORE it reaches your server. This is defense in depth: even if your
 # server's iptables are misconfigured, the firewall still blocks bad ports.
 
+# Cloudflare's ranges come from the snapshot `hatchkit host updates` checks
+# against Cloudflare's live list (modules/cloudflare-ips).
+module "cloudflare_ips" {
+  source = "../../modules/cloudflare-ips"
+}
+
+locals {
+  # Every hostname this stack creates goes through Cloudflare's proxy.
+  dns_proxied = var.dns_provider == "cloudflare" && var.cloudflare_proxied
+
+  # 80/443: what the operator set, else Cloudflare only when the records are
+  # proxied (nobody else has a reason to reach the origin), else everyone.
+  http_source_ips = var.http_source_ips != null ? var.http_source_ips : (
+    local.dns_proxied ? module.cloudflare_ips.cidrs : ["0.0.0.0/0", "::/0"]
+  )
+
+  # 8000 stays closed unless the operator names their own address, and
+  # closes again with coolify_bootstrapped = true.
+  coolify_bootstrap_source_ips = var.coolify_bootstrapped ? [] : var.coolify_bootstrap_source_ips
+}
+
 resource "hcloud_firewall" "web" {
   count = var.firewall_enabled ? 1 : 0
   # `count` is a Terraform meta-argument. When 0, the resource isn't created.
@@ -94,48 +115,57 @@ resource "hcloud_firewall" "web" {
 
   name = "${var.server_name}-fw"
 
-  # SSH — needed for Ansible bootstrap and emergency access.
-  # Once Tailscale is set up, you could remove this and SSH over the tailnet.
-  rule {
-    description = "SSH"
-    direction   = "in"
-    protocol    = "tcp"
-    port        = "22"
-    source_ips  = ["0.0.0.0/0", "::/0"]
-    # Opening SSH to the world is fine IF you enforce key-only auth
-    # (which the Ansible ssh_hardening role does). For extra lockdown,
-    # replace these with your specific IP ranges.
-  }
-
-  # HTTP/HTTPS — Coolify's Traefik reverse proxy needs these.
-  rule {
-    description = "HTTP"
-    direction   = "in"
-    protocol    = "tcp"
-    port        = "80"
-    source_ips  = ["0.0.0.0/0", "::/0"]
-  }
-
-  rule {
-    description = "HTTPS"
-    direction   = "in"
-    protocol    = "tcp"
-    port        = "443"
-    source_ips  = ["0.0.0.0/0", "::/0"]
-  }
-
-  # Coolify bootstrap port — needed only during initial setup.
-  # After Coolify has a domain + HTTPS, set coolify_bootstrapped = true
-  # and re-apply to remove this rule. Also run playbooks/lockdown-coolify.yml
-  # to close the port in UFW.
+  # SSH. ssh_source_ips has no default: you choose who reaches port 22.
+  # [] makes no rule at all (Hetzner rejects a rule with no sources), which
+  # closes public SSH; do that only once SSH over Tailscale works.
   dynamic "rule" {
-    for_each = var.coolify_bootstrapped ? [] : [1]
+    for_each = length(var.ssh_source_ips) > 0 ? [1] : []
     content {
-      description = "Coolify dashboard (bootstrap only — remove after setup)"
+      description = "SSH"
+      direction   = "in"
+      protocol    = "tcp"
+      port        = "22"
+      source_ips  = var.ssh_source_ips
+    }
+  }
+
+  # HTTP/HTTPS for Coolify's Traefik proxy. See local.http_source_ips.
+  dynamic "rule" {
+    for_each = length(local.http_source_ips) > 0 ? [1] : []
+    content {
+      description = "HTTP"
+      direction   = "in"
+      protocol    = "tcp"
+      port        = "80"
+      source_ips  = local.http_source_ips
+    }
+  }
+
+  dynamic "rule" {
+    for_each = length(local.http_source_ips) > 0 ? [1] : []
+    content {
+      description = "HTTPS"
+      direction   = "in"
+      protocol    = "tcp"
+      port        = "443"
+      source_ips  = local.http_source_ips
+    }
+  }
+
+  # Coolify's dashboard on 8000 is closed by default. A fresh Coolify makes
+  # whoever registers first the admin, and Docker publishes the port past
+  # UFW, so this rule is the only thing between the internet and that form.
+  # Do the first setup through an SSH tunnel:
+  #   ssh -L 8000:localhost:8000 root@<server-ip>   then http://localhost:8000
+  # coolify_bootstrap_source_ips opens it to named addresses instead.
+  dynamic "rule" {
+    for_each = length(local.coolify_bootstrap_source_ips) > 0 ? [1] : []
+    content {
+      description = "Coolify dashboard (first setup only)"
       direction   = "in"
       protocol    = "tcp"
       port        = "8000"
-      source_ips  = ["0.0.0.0/0", "::/0"]
+      source_ips  = local.coolify_bootstrap_source_ips
     }
   }
 

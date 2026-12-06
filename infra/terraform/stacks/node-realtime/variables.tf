@@ -177,16 +177,72 @@ variable "firewall_enabled" {
   default     = true
 }
 
+variable "ssh_source_ips" {
+  description = <<-EOT
+    Source CIDRs allowed to reach SSH (22) from the internet. No default: an
+    open port 22 is a choice, not something a stack should hand you.
+
+      ["203.0.113.7/32"]      your own address, for the first Ansible run
+      []                      no public SSH. Use it once SSH over Tailscale
+                              works: the tailnet does not come in through
+                              this rule.
+      ["0.0.0.0/0", "::/0"]   everyone, as this stack did before the variable
+                              existed. A stack made back then keeps its
+                              firewall unchanged with this value.
+
+    LOCK-OUT RISK: after an apply with a value that leaves out the address
+    you connect from, you cannot open a new SSH session. Before you narrow
+    it, confirm a second way in (SSH over Tailscale, or the Hetzner web
+    console), and read the rule change in `terraform plan`.
+  EOT
+  type        = list(string)
+}
+
+variable "http_source_ips" {
+  description = <<-EOT
+    Source CIDRs allowed on 80/443. null (the default) decides from DNS:
+    Cloudflare's ranges when dns_provider = "cloudflare" and
+    cloudflare_proxied = true, everyone otherwise. Let's Encrypt HTTP-01
+    still works through the proxy.
+
+    Set ["0.0.0.0/0", "::/0"] when the server also answers hostnames that
+    are not proxied (records outside this stack, DNS-only records, a
+    TLS-ALPN challenge). [] closes both ports.
+
+    A stack applied before this variable existed, with proxied DNS, shows
+    80/443 narrowing to Cloudflare in its next plan.
+  EOT
+  type        = list(string)
+  default     = null
+}
+
+variable "coolify_bootstrap_source_ips" {
+  description = <<-EOT
+    Source CIDRs allowed on Coolify's dashboard port (8000) until
+    coolify_bootstrapped = true. Default [] keeps it closed: do the first
+    setup through `ssh -L 8000:localhost:8000 root@<server-ip>` or over
+    Tailscale. A fresh Coolify gives the first person to register the admin
+    account, so the whole internet is refused here; name your own address
+    (e.g. ["203.0.113.7/32"]) if you cannot tunnel.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for cidr in var.coolify_bootstrap_source_ips : !can(regex("/0$", cidr))])
+    error_message = "coolify_bootstrap_source_ips must name specific addresses (e.g. 203.0.113.7/32), not 0.0.0.0/0 or ::/0."
+  }
+}
+
 variable "coolify_bootstrapped" {
   description = <<-EOT
-    Set to true AFTER Coolify is configured with a domain and HTTPS.
-    This removes the bootstrap port (8000) from the Hetzner Cloud Firewall.
+    true closes port 8000 whatever coolify_bootstrap_source_ips says. Set it
+    once Coolify answers on its HTTPS domain. With the default
+    coolify_bootstrap_source_ips = [] the port is closed either way.
 
-    Two-phase flow:
-    1. terraform apply (coolify_bootstrapped = false) — port 8000 open
-    2. Install Coolify, configure domain + HTTPS
-    3. terraform apply (coolify_bootstrapped = true) — port 8000 closed
-    4. ansible-playbook playbooks/lockdown-coolify.yml — port 8000 closed in UFW too
+    A stack applied while this was false, before
+    coolify_bootstrap_source_ips existed, had 8000 open to everyone: its
+    next plan removes that rule.
   EOT
   type        = bool
   default     = false

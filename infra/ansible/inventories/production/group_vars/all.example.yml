@@ -111,21 +111,25 @@ ufw_allowed_tcp_ports:
   - 80
   - 443
 
-# For Coolify bootstrap, uncomment:
-# ufw_extra_tcp_ports:
-#   - 8000
-#   - 6001
-#   - 6002
+# Coolify's first setup needs no extra port here: its dashboard (8000) is a
+# port Docker publishes, which this list does not control. Reach it through
+#   ssh -L 8000:localhost:8000 root@<host>
 
 ufw_restrict_ssh_to_tailscale: false
 
-# Docker-UFW mitigation: block Docker-published ports from external access.
-# When enabled, only ports in ufw_docker_allowed_ports are reachable from
-# the internet. Coolify ports like 8080 (Traefik dashboard) are blocked.
-ufw_docker_mitigation: false
+# Docker-UFW mitigation: Docker-published ports bypass UFW. With this on
+# (the role's default) only the container ports in ufw_docker_allowed_ports
+# are reachable from the internet; Coolify's dashboard (8000) and Traefik's
+# (8080) are not. On a host that already runs containers, check first that
+# nothing outside depends on another published port.
+ufw_docker_mitigation: true
 # ufw_docker_allowed_ports:
 #   - "80"
 #   - "443"
+# Container ports for the tailnet only, e.g. Coolify's dashboard
+# (host 8000 -> container 8080) at http://<tailscale-ip>:8000:
+# ufw_docker_tailnet_ports:
+#   - "8080"
 
 # ---------------------------------------------------------------------------
 # Tailscale

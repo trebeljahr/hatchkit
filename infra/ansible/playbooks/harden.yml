@@ -13,8 +13,9 @@
 # Usage:
 #   ansible-playbook -i ansible/inventories/production/hosts.ini ansible/playbooks/harden.yml
 #
-# For Coolify servers, pass extra bootstrap ports:
-#   ansible-playbook ... -e '{"ufw_extra_tcp_ports": [8000, 6001, 6002]}'
+# For Coolify servers: the dashboard port (8000) stays closed. Docker
+# publishes it past UFW, and the ufw role's ufw-docker rules drop it. Do the
+# first setup through `ssh -L 8000:localhost:8000 root@<host>`.
 
 - name: Harden VPS with full security baseline
   hosts: all

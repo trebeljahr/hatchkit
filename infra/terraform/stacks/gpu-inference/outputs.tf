@@ -91,17 +91,24 @@ output "next_steps" {
     2. Add server to Ansible inventory (ansible/inventories/production/hosts.ini)
     3. Run: make harden
     4. Install Coolify: ./scripts/install-coolify.sh
-    5. Configure Coolify app + DBs: hatchkit create  (interactive, drives the Coolify API)
+    5. Create Coolify's admin account through an SSH tunnel. Port 8000 is
+       closed in the Hetzner firewall, and the first person to register on a
+       fresh Coolify becomes its admin:
+         ssh -L 8000:localhost:8000 root@${hcloud_server.main.ipv4_address}
+         open http://localhost:8000
+    6. In Coolify, set the dashboard's domain and check it answers on HTTPS
+    7. Configure Coolify app + DBs: hatchkit create  (interactive, drives the Coolify API)
 
     Phase 2 — Lockdown:
-    6. Set coolify_bootstrapped = true in terraform.tfvars
-    7. Run: terraform apply
-    8. Run: make lockdown
+    8. Run: make lockdown  (removes bootstrap ports from UFW, then checks
+       from your machine that 8000 does not answer)
+    9. If you opened 8000 with coolify_bootstrap_source_ips: set
+       coolify_bootstrapped = true, then terraform apply
 
     Phase 3 — GPU platform:
-    9. Select a supported ML service with hatchkit create --ml-services <name> --gpu-platforms <platform>
-    10. Follow Hatchkit's generated endpoint and environment instructions for that service
-    11. Verify inference with the selected service's own test command
+    10. Select a supported ML service with hatchkit create --ml-services <name> --gpu-platforms <platform>
+    11. Follow Hatchkit's generated endpoint and environment instructions for that service
+    12. Verify inference with the selected service's own test command
 
     See docs/gpu-inference-pipeline.md for platform comparison and cost analysis.
   EOT

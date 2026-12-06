@@ -76,9 +76,18 @@ make tf-apply STACK=myapp
 After the server is up (~2 min for cloud-init), harden it and install Coolify:
 
 ```bash
-make bootstrap INVENTORY=ansible/inventories/production/hosts.ini
+make harden INVENTORY=ansible/inventories/production/hosts.ini
 ./scripts/install-coolify.sh
 ```
+
+Coolify's dashboard listens on port 8000, and a fresh Coolify makes the first person to register its admin. The stacks keep that port closed in the Hetzner firewall, and the `ufw` role's ufw-docker rules drop it on the host. Create the admin account through an SSH tunnel:
+
+```bash
+ssh -L 8000:localhost:8000 root@<server-ip>
+# then open http://localhost:8000
+```
+
+Set the dashboard's domain in Coolify, check it answers on HTTPS, then run `make lockdown`. It checks from your machine that 8000 does not answer.
 
 ### Phase 3: App stack (Coolify API)
 
@@ -238,7 +247,12 @@ Documented in `docs/security-and-admin-access.md`:
 
 - **SSH**: key-only auth, password auth disabled (Ansible `ssh_hardening` role)
 - **Admin access**: Tailscale preferred. SSH over the tailnet, not the public internet.
-- **Firewall**: Hetzner Cloud firewall allows only 22 (SSH), 80 (HTTP), 443 (HTTPS). Bootstrap port 8000 is closed after Coolify setup.
+- **Firewall**: the Hetzner Cloud firewall of each server stack starts closed.
+  - **22**: `ssh_source_ips` has no default. You name who reaches SSH: your own address for the first Ansible run, `[]` once SSH over Tailscale works.
+  - **80/443**: Cloudflare's ranges only when the stack's DNS is proxied (`dns_provider = "cloudflare"`, `cloudflare_proxied = true`; on `hardened-vps`, `cloudflare_proxied = true`), everyone otherwise. `http_source_ips` overrides it. The ranges come from `terraform/modules/cloudflare-ips`, which reads the snapshot `hatchkit host updates` checks against Cloudflare's live list.
+  - **8000** (Coolify's dashboard): closed. First setup goes through `ssh -L 8000:localhost:8000 root@<server-ip>`. `coolify_bootstrap_source_ips` opens it to named addresses, never to `0.0.0.0/0`.
+  - On the host, the `ufw` role installs ufw-docker by default (`ufw_docker_mitigation: true`): Docker-published ports bypass UFW's own rules.
+  - See "Upgrading a stack made before 2026-12" in `docs/security-and-admin-access.md` before the next `terraform apply` or `make harden` on an older server.
 - **Secrets**: never in `.tf` files or committed `.env` files. Use `TF_VAR_` environment variables for Terraform, Coolify encrypted storage for app secrets.
 - **State files**: `.tfstate` contains all resource attributes including secrets. Never commit it. Use remote state (S3 backend) for teams.
 

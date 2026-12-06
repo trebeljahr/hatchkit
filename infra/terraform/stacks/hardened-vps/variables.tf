@@ -1,7 +1,7 @@
 # variables.tf — Inputs for the hardened VPS stack.
 #
 # This stack creates a general-purpose hardened Hetzner server with:
-# - Hetzner Cloud Firewall (22, 80, 443 only)
+# - Hetzner Cloud Firewall (22, 80, 443, each from the sources you name)
 # - Hardened cloud-init for first-boot security
 # - SSH key injection
 #
@@ -65,15 +65,36 @@ variable "firewall_enabled" {
 }
 
 variable "ssh_source_ips" {
-  description = "Source CIDRs allowed to reach public SSH (22). [] closes public SSH at the provider firewall."
+  description = <<-EOT
+    Source CIDRs allowed to reach SSH (22) from the internet. No default: an
+    open port 22 is a choice, not something a stack should hand you.
+
+      ["203.0.113.7/32"]      your own address, for the first Ansible run
+      []                      no public SSH. Use it once SSH over Tailscale
+                              works: the tailnet does not come in through
+                              this rule.
+      ["0.0.0.0/0", "::/0"]   everyone, the default before 2026-12. A stack
+                              that relied on that default keeps its firewall
+                              unchanged with this value.
+
+    LOCK-OUT RISK: after an apply with a value that leaves out the address
+    you connect from, you cannot open a new SSH session. Before you narrow
+    it, confirm a second way in (SSH over Tailscale, or the Hetzner web
+    console), and read the rule change in `terraform plan`.
+  EOT
   type        = list(string)
-  default     = ["0.0.0.0/0", "::/0"]
+}
+
+variable "cloudflare_proxied" {
+  description = "true when every hostname that points at this server is proxied through Cloudflare. 80/443 then accept Cloudflare's ranges only (modules/cloudflare-ips), unless http_source_ips says otherwise."
+  type        = bool
+  default     = false
 }
 
 variable "http_source_ips" {
-  description = "Source CIDRs allowed on 80/443. Set to Cloudflare's ranges (https://www.cloudflare.com/ips/) when every hostname is proxied, so scanners cannot reach the origin directly. Let's Encrypt HTTP-01 still works through the proxy."
+  description = "Source CIDRs allowed on 80/443. null (the default): Cloudflare's ranges when cloudflare_proxied = true, everyone otherwise. [] closes both ports (a box with no web service). Let's Encrypt HTTP-01 still works through the proxy."
   type        = list(string)
-  default     = ["0.0.0.0/0", "::/0"]
+  default     = null
 }
 
 variable "tailscale_direct_udp" {

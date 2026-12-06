@@ -4,8 +4,10 @@ ufw_allowed_tcp_ports:
   - 80
   - 443
 
-# Extra ports for bootstrap phase (e.g., Coolify dashboard)
-# These get removed by the lockdown playbook.
+# Extra INPUT ports for a bootstrap phase; the lockdown playbook removes
+# 8000/6001/6002 again. This list does not open a port Docker publishes
+# (see ufw_docker_mitigation), so it is not how you reach Coolify's
+# dashboard: use `ssh -L 8000:localhost:8000 root@<host>`.
 ufw_extra_tcp_ports: []
 
 # TCP ports open only to the tailnet (100.64.0.0/10), e.g. a second sshd port
@@ -17,21 +19,37 @@ ufw_tailnet_tcp_ports: []
 # with a rule allowing 100.64.0.0/10 only.
 ufw_restrict_ssh_to_tailscale: false
 
-# Docker-UFW integration via chaifeng/ufw-docker.
-# When true, installs the canonical ufw-docker script which modifies
-# /etc/ufw/after.rules to bridge UFW with Docker's FORWARD chain. This is
-# what Coolify themselves recommend for users who want host-level firewall
-# integration alongside Docker.
+# Docker-UFW integration via chaifeng/ufw-docker. On by default: Docker
+# publishes container ports through its own FORWARD rules, which UFW's
+# allow/deny list never sees, so without this every published port (Coolify's
+# dashboard on 8000, Traefik's on 8080) answers the internet whatever
+# `ufw status` says. The script adds a block to /etc/ufw/after.rules that
+# drops forwarded traffic from outside unless `ufw route allow` names it.
+# It is what Coolify recommend for a host firewall next to Docker.
 # https://github.com/chaifeng/ufw-docker
-ufw_docker_mitigation: false
+#
+# The role also installs it on a host that has no Docker yet, so the rules are
+# in place before Coolify's installer brings Docker.
+#
+# Turning this on for a host that already runs containers closes every
+# published port that is not in ufw_docker_allowed_ports below. Host services
+# (sshd) are not forwarded traffic and are not affected. Set false only when
+# a provider firewall is the one control you want.
+ufw_docker_mitigation: true
 
-# Forwarded TCP ports to allow through to Docker containers via
-# `ufw route allow`. Anything not listed is blocked by ufw-docker's
-# default-deny in /etc/ufw/after.rules — Coolify dashboard ports
-# (8000, 8080, 8001) are blocked automatically.
+# Container ports reachable from the internet, via `ufw route allow`.
+# These are the ports INSIDE the container (the rule sees traffic after
+# Docker's port mapping): Traefik listens on 80/443 in its container too.
+# Anything not listed is dropped.
 ufw_docker_allowed_ports:
   - "80"
   - "443"
+
+# Container ports reachable from the tailnet only (100.64.0.0/10). Tailnet
+# traffic to a published port is forwarded traffic like any other, so it needs
+# its own allow. Coolify's dashboard is host port 8000 -> container port 8080:
+# list "8080" to open http://<tailscale-ip>:8000 for the first setup.
+ufw_docker_tailnet_ports: []
 
 # Pin chaifeng/ufw-docker to a specific upstream tag for reproducibility.
 # Update both fields together when bumping. Hash is sha256 of the script.
