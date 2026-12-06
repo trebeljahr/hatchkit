@@ -914,7 +914,7 @@ Runs a private repo's Apple jobs (macOS and iOS builds) on this Mac instead of G
 ```bash
 hatchkit mac-runner on                        # set APPLE_RUNNER=hatchkit-mac on this checkout's repo
 hatchkit mac-runner run build-macos.yml -f upload=false   # dispatch, then host the run's Apple jobs here
-hatchkit mac-runner serve                     # host what a tag push or an agent queued
+hatchkit mac-runner serve                     # host the runs you pushed or dispatched
 hatchkit mac-runner serve --run 1234567890    # host one run
 hatchkit mac-runner status [--json]           # the variable, and the jobs waiting for this Mac
 hatchkit mac-runner off                       # Apple jobs go back to GitHub
@@ -922,18 +922,57 @@ hatchkit mac-runner off                       # Apple jobs go back to GitHub
 
 The Apple jobs choose their runner with `runs-on: ${{ vars.APPLE_RUNNER || 'macos-15' }}`. The starter's `mobile-release.yml` and `desktop-release.yml` and the signing template `build-ios.yml` already do this. With the variable unset, nothing changes. With it set, the jobs wait for this Mac. The rest of the workflow stays on GitHub: artifacts, TestFlight, Steam, itch and the draft release.
 
-`serve` downloads the latest `actions/runner` once and checks its SHA-256 against the release notes. Then it registers a just-in-time runner for the repo. The runner takes one job and deregisters. `serve` starts a new runner after each job until the watched runs finish, then removes the job workspaces. No runner exists while `serve` is not running, so no job can start on this Mac unasked. A job that nobody serves fails after 24 hours.
+`serve` downloads the latest `actions/runner` once and checks its SHA-256 against the release notes. Then it registers a just-in-time runner for the repo. The runner takes one job and deregisters. `serve` starts a new runner after each job until the watched runs finish, then removes the job workspaces and the job home. No runner exists while `serve` is not running, so no job can start on this Mac unasked. A job that nobody serves fails after 24 hours.
 
-The jobs run as the logged-in user, niced, with `caffeinate` holding off sleep. Their environment holds only `HOME`, `PATH`, `USER`, `SHELL`, `TMPDIR` and `LANG`, so none of your tokens reach a step. A workflow that runs on both kinds of runner must keep to these rules on a self-hosted Mac:
+### Which runs `serve` hosts
 
-- Keep signing material in `RUNNER_TEMP`. Never delete a home directory such as `~/.appstoreconnect`, because it holds your own keys.
+`serve` hosts a run only when all of these hold:
+
+- the run belongs to the repo `serve` was started for, and its commit is in that repo, not in a fork;
+- its event is `workflow_dispatch` or `push`;
+- the person who started it, and the person who last re-ran it, is the user `gh` is logged in as.
+
+`--allow-actor <login>` adds a person (a collaborator, a release bot). It does not add events.
+
+GitHub assigns a queued job to any runner that has the label. `serve` cannot turn down one job. So it checks every 10 seconds, and while a run it does not host has a job queued for the label, it prints that run, registers no runner, lets a job that is already running finish, and exits 1. Cancel the run (`gh run cancel <id>`) or allow its actor, then start `serve` again. A job can also be queued in the seconds after a check. If such a job reaches a runner, `serve` kills that runner at the next check and prints the job's name. The job ran on this Mac for those seconds.
+
+### What a job can reach
+
+The jobs run as the logged-in user, niced, with `caffeinate` holding off sleep.
+
+Each `serve` makes a new home directory under `~/Library/Caches/hatchkit/mac-runner/homes/` and deletes it when it stops. A job's environment holds `HOME` and `CFFIXED_USER_HOME` (both that directory), `PATH`, `LANG`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR` and `DEVELOPER_DIR`. When `~/.rustup` exists, `RUSTUP_HOME` points at it and `CARGO_HOME` is in the job home. None of your tokens are in the environment, and `SSH_AUTH_SOCK` is not.
+
+A tool that looks in the home directory finds the job home, which is empty:
+
+- `gh` is not logged in, git has no global config, npm and pnpm have no user config, and hatchkit has no config.
+- The keychain search list is empty. A job adds its own temporary keychain to it. Your login keychain and your signing identities are not in it, and your own search list never changes.
+- Xcode writes DerivedData, the SwiftPM cache and provisioning profiles to the job home. Every `serve` builds from a cold cache, as a GitHub-hosted runner does.
+
+This is not a sandbox. A job is a process of your user, so it can still do the following:
+
+- Open any of your files by full path, for example `/Users/you/.ssh/id_ed25519` or `/Users/you/.config/gh/hosts.yml`.
+- Use `ssh`. OpenSSH takes the home directory from the account, not from `HOME`, so it reads your `~/.ssh`.
+- Ask the login keychain for an item by naming the keychain file. The keychain is unlocked while you are logged in.
+- Reach what your session runs: Tailscale (`tailscale ssh`), Docker, local dev servers, your temporary directory.
+
+The home directory stops a workflow, an action or a build tool from picking up your credentials by default. The run filter decides whose code runs here. Neither stops code that looks for your files on purpose. For that, run `serve` where your files are not:
+
+- A second macOS account. Create a standard user, log in to it (fast user switching is enough), install Xcode's command line setup and `gh` there, and give `gh` a fine-grained token for the one repo with Actions, Administration and Variables access. Run `hatchkit mac-runner serve --repo <owner/name>` in that account. Your home directory is closed to it by file permissions.
+- A macOS VM, with the same setup inside it.
+
+hatchkit does not create the account or the VM.
+
+A workflow that runs on both kinds of runner must keep to these rules on a self-hosted Mac:
+
+- Keep signing material in `RUNNER_TEMP`.
 - Skip `maxim-lobanov/setup-xcode` and anything else that uses `sudo` (`if: runner.environment == 'github-hosted'`).
-- Turn off the `setup-node` pnpm cache (`cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}`). Otherwise it uploads your whole pnpm store to the Actions cache.
-- Delete a temporary keychain in an `if: always()` step. If a job stops before that step, `serve` removes the keychain from the search list when it exits.
-- Sign with the SHA-1 of the identity you imported (`security find-identity -v -p codesigning "$KEYCHAIN_PATH"`), not with its name. The Mac's login keychain usually holds an identity with the same name, and `codesign` refuses a name that matches in two keychains as ambiguous.
+- Turn off the `setup-node` pnpm cache (`cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}`). Otherwise it uploads the whole pnpm store to the Actions cache.
+- Delete a temporary keychain in an `if: always()` step. It holds the signing key, unlocked, until then.
+- Sign with the SHA-1 of the identity you imported (`security find-identity -v -p codesigning "$KEYCHAIN_PATH"`), not with its name. A name that matches in two keychains is refused as ambiguous.
 - Read a Keychain `.p12` export with `/usr/bin/openssl` (LibreSSL). Its RC2-40 encryption fails in Homebrew's OpenSSL 3+, which comes first on the Mac's `PATH`.
+- Do not expect anything from `~`: no `~/.gitconfig`, no `~/.npmrc`, no `~/private_keys`. Pass what a step needs as a secret.
 
-`--parallel 2` runs two jobs at once. The jobs then share one keychain search list, so two signing jobs that start at the same second can drop each other's entry. `--keep-work` keeps the workspaces in `~/Library/Caches/hatchkit/mac-runner/slots` for inspection.
+`--parallel 2` runs two jobs at once. The jobs share the job home and its keychain search list, so two signing jobs that start at the same second can drop each other's entry. `--keep-work` keeps the workspaces (`slots/`) and the job home (`homes/`) in `~/Library/Caches/hatchkit/mac-runner` for inspection.
 
 ---
 

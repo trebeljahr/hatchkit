@@ -143,7 +143,7 @@ The Cloudflare audit uses a separate read-only user token, never the operator to
 
 SES project IAM isolation and newsletter-service isolation have separate planning and verification steps. Read subcommand help and the email guide. Do not substitute the operator's SES credential into an app. `listmonk user` and `listmonk list` can mutate shared provider state.
 
-Before private-repo Apple dispatch, run `mac-runner status --repo owner/name`. When `APPLE_RUNNER` is set, use an authorized `mac-runner run` or `serve`; a plain dispatch can wait without a host. Preserve existing signing material and keep temporary credentials scoped to the job.
+Before private-repo Apple dispatch, run `mac-runner status --repo owner/name`. When `APPLE_RUNNER` is set, use an authorized `mac-runner run` or `serve`; a plain dispatch can wait without a host. `serve` hosts only `workflow_dispatch` and `push` runs of that repo started by the `gh` user, and exits 1 while another run has a job queued for the label. Jobs get a throwaway home and no operator tokens, but run as the operator's user, so they are not sandboxed. Preserve existing signing material and keep temporary credentials scoped to the job.
 
 ## Documentation and code
 

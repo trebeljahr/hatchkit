@@ -6,6 +6,17 @@
  * With it set to a label, they wait for a runner with that label — this Mac,
  * which registers a just-in-time runner only while `mac-runner serve` runs.
  * Nothing listens otherwise, so no job can start here unasked.
+ *
+ * What a job can reach. It is a process of the logged-in user, so nothing
+ * here is a sandbox: a job can open any file of that user by its full path
+ * and talk to what that user's session runs (the unlocked login keychain,
+ * Tailscale, a local Docker). Two things narrow that:
+ *   - runnerEnv gives it a throwaway home and no tokens, so no tool finds the
+ *     operator's SSH keys, gh login, npm token, hatchkit config or keychain
+ *     search list where it looks by default;
+ *   - runRefusal keeps serve to runs the operator caused, so the code that
+ *     runs here is code the operator pushed or dispatched.
+ * A hard boundary is a second macOS account or a VM; see the docs.
  */
 
 export const RUNNER_VARIABLE = "APPLE_RUNNER";
@@ -96,12 +107,9 @@ export function runIdFromDispatchOutput(output: string, repo: string): number | 
   return match ? Number(match[1]) : null;
 }
 
-export interface RunSummary {
-  id: number;
+export interface RunSummary extends RunOrigin {
   created_at: string;
   head_branch: string | null;
-  event: string;
-  actor?: { login: string } | null;
 }
 
 /** The run a dispatch just created: the newest workflow_dispatch run of this
@@ -147,14 +155,37 @@ export function jobsForLabel(
   };
 }
 
+/** Folders a job's throwaway home starts with. `security` writes the
+ *  keychain search list to Library/Preferences/com.apple.security.plist and
+ *  reports success without writing when the folder is missing; the signing
+ *  step's identity is then never found. Everything else (DerivedData, the
+ *  SwiftPM and pnpm caches, provisioning profiles) is created by its tool. */
+export const JOB_HOME_DIRS = ["Library/Preferences", "Library/Keychains"];
+
 /** The environment a job sees. The runner hands its own environment to every
- *  step, so it gets a minimal one: the tools the Apple jobs call, and none of
- *  the operator's tokens (a GH_TOKEN would outrank the job's own token). */
-export function runnerEnv(env: NodeJS.ProcessEnv, home: string): Record<string, string> {
+ *  step, so it gets a minimal one: the tools the Apple jobs call, none of
+ *  the operator's tokens (a GH_TOKEN would outrank the job's own token), and
+ *  a home directory that is not the operator's.
+ *
+ *  `jobHome` is set twice: `security`, git, ssh, gh, node and most CLIs read
+ *  HOME; Foundation (xcodebuild, altool, notarytool) ignores HOME and reads
+ *  the account's home unless CFFIXED_USER_HOME names another.
+ *
+ *  `rust` is the operator's own Rust install, when there is one: its
+ *  toolchains are tools like /opt/homebrew, so its proxies stay on PATH and
+ *  RUSTUP_HOME points at them. CARGO_HOME stays in the job's home, so
+ *  ~/.cargo/credentials.toml is not what cargo reads. */
+export function runnerEnv(
+  env: NodeJS.ProcessEnv,
+  jobHome: string,
+  rust?: { cargoBin: string; rustupHome: string },
+): Record<string, string> {
   const out: Record<string, string> = {
-    HOME: home,
+    HOME: jobHome,
+    CFFIXED_USER_HOME: jobHome,
     PATH: [
-      `${home}/.cargo/bin`,
+      `${jobHome}/.cargo/bin`,
+      ...(rust ? [rust.cargoBin] : []),
       "/opt/homebrew/bin",
       "/opt/homebrew/sbin",
       "/usr/local/bin",
@@ -165,9 +196,70 @@ export function runnerEnv(env: NodeJS.ProcessEnv, home: string): Record<string, 
     ].join(":"),
     LANG: env.LANG || "en_US.UTF-8",
   };
+  if (rust) {
+    out.RUSTUP_HOME = rust.rustupHome;
+    out.CARGO_HOME = `${jobHome}/.cargo`;
+  }
   for (const key of ["USER", "LOGNAME", "SHELL", "TMPDIR", "DEVELOPER_DIR"]) {
     const value = env[key];
     if (value) out[key] = value;
   }
   return out;
+}
+
+/** Events serve hosts: the two a person with write access causes directly. A
+ *  pull request, a schedule, a workflow_run chain or a comment trigger can
+ *  start with someone else. */
+export const ACCEPTED_EVENTS = ["workflow_dispatch", "push"];
+
+export interface RunOrigin {
+  id: number;
+  event: string;
+  actor?: { login: string } | null;
+  triggering_actor?: { login: string } | null;
+  repository?: { full_name: string } | null;
+  head_repository?: { full_name: string } | null;
+}
+
+/** Why serve does not host this run; null when it does. A run is hosted when
+ *  it belongs to the repo serve was started for, its commit is in that repo
+ *  (not a fork), its event is one of ACCEPTED_EVENTS, and both the person who
+ *  caused it and the person who last re-ran it are the gh user or a login the
+ *  operator named. A field GitHub left out counts against the run. */
+export function runRefusal(
+  run: RunOrigin,
+  opts: { repo: string; actors: string[] },
+): string | null {
+  const repo = opts.repo.toLowerCase();
+  const home = run.repository?.full_name?.toLowerCase();
+  if (home !== repo) return `it belongs to ${run.repository?.full_name ?? "an unknown repo"}`;
+  const head = run.head_repository?.full_name?.toLowerCase();
+  if (head !== repo) {
+    return `its commit is in ${run.head_repository?.full_name ?? "a repo that no longer exists"}`;
+  }
+  if (!ACCEPTED_EVENTS.includes(run.event)) return `its event is ${run.event || "unknown"}`;
+  const allowed = new Set(opts.actors.map((a) => a.toLowerCase()));
+  for (const [role, who] of [
+    ["started", run.actor?.login],
+    ["re-run", run.triggering_actor?.login],
+  ] as const) {
+    if (!who) return `GitHub does not say who ${role === "started" ? "started" : "re-ran"} it`;
+    if (!allowed.has(who.toLowerCase())) return `it was ${role} by ${who}`;
+  }
+  return null;
+}
+
+/** Jobs of a run serve refused that a runner of this serve picked up anyway:
+ *  GitHub hands a queued job to any runner with the label, and a job can be
+ *  queued in the seconds after serve last looked. */
+export function jobsOnRunners(jobs: JobSummary[], runnerNames: string[]): JobSummary[] {
+  const mine = new Set(runnerNames);
+  return jobs.filter(
+    (job) => job.status !== "completed" && job.runner_name !== null && mine.has(job.runner_name),
+  );
+}
+
+/** A GitHub login, for --allow-actor (`dependabot[bot]` style included). */
+export function isLogin(value: string): boolean {
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/.test(value);
 }

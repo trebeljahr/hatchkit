@@ -7,7 +7,10 @@
  *   - the keychain scrub must only ever drop paths under the runner
  *     directory — dropping the login keychain from the search list breaks
  *     every app that signs or reads a password;
- *   - the jobs' environment must not carry the operator's tokens;
+ *   - the jobs' environment must not carry the operator's tokens, and their
+ *     home must not be the operator's (HOME and CFFIXED_USER_HOME both);
+ *   - serve must refuse a run the operator did not cause: a missing field
+ *     must count against the run, never as a match;
  *   - the runner package is only trusted with the SHA-256 from its release.
  *
  * Run: pnpm --filter hatchkit test:mac-runner
@@ -16,7 +19,10 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_LABEL,
   isActiveRun,
+  isLogin,
+  JOB_HOME_DIRS,
   jobsForLabel,
+  jobsOnRunners,
   labelProblem,
   parseFields,
   parseKeychainList,
@@ -26,6 +32,7 @@ import {
   runIdFromDispatchOutput,
   runnerEnv,
   runnerPackage,
+  runRefusal,
   scrubKeychains,
 } from "./src/mac-runner/plan.js";
 
@@ -112,23 +119,140 @@ check("the keychain scrub drops only temporary keychains under the runner direct
   assert.equal(scrubKeychains(list, `${root}/`)?.length, 3, "trailing slash is the same root");
 });
 
-check("the jobs' environment carries no tokens", () => {
+check("the jobs' environment carries no tokens and not the operator's home", () => {
+  const jobHome = "/Users/me/Library/Caches/hatchkit/mac-runner/homes/4242";
   const env = runnerEnv(
     {
       GH_TOKEN: "ghp_x",
       GITHUB_TOKEN: "ghp_y",
       CLOUDFLARE_API_TOKEN: "cf",
       AWS_SECRET_ACCESS_KEY: "aws",
+      SSH_AUTH_SOCK: "/private/tmp/agent.sock",
+      HOME: "/Users/me",
+      CFFIXED_USER_HOME: "/Users/me",
       USER: "me",
       SHELL: "/bin/zsh",
       PATH: "/Users/me/.nvm/versions/node/v20/bin:/usr/bin",
     },
-    "/Users/me",
+    jobHome,
   );
-  assert.deepEqual(Object.keys(env).sort(), ["HOME", "LANG", "PATH", "SHELL", "USER"]);
-  assert.equal(env.HOME, "/Users/me");
-  assert.ok(env.PATH.startsWith("/Users/me/.cargo/bin:/opt/homebrew/bin"), env.PATH);
+  assert.deepEqual(Object.keys(env).sort(), [
+    "CFFIXED_USER_HOME",
+    "HOME",
+    "LANG",
+    "PATH",
+    "SHELL",
+    "USER",
+  ]);
+  // Both: `security` and most CLIs read HOME, Foundation (xcodebuild) reads
+  // CFFIXED_USER_HOME and otherwise the account's real home.
+  assert.equal(env.HOME, jobHome);
+  assert.equal(env.CFFIXED_USER_HOME, jobHome);
+  assert.ok(env.PATH.startsWith(`${jobHome}/.cargo/bin:/opt/homebrew/bin`), env.PATH);
   assert.ok(!env.PATH.includes(".nvm"), "the operator's PATH is not inherited");
+  for (const value of Object.values(env)) {
+    assert.ok(
+      !/^\/Users\/me(\/(?!Library\/Caches\/hatchkit\/)|$)/.test(value) &&
+        !value.includes(":/Users/me/."),
+      `no value points into the operator's home: ${value}`,
+    );
+  }
+});
+
+check("the operator's Rust toolchains are tools; cargo's credentials are not", () => {
+  const jobHome = "/runner/homes/1";
+  const env = runnerEnv({}, jobHome, {
+    cargoBin: "/Users/me/.cargo/bin",
+    rustupHome: "/Users/me/.rustup",
+  });
+  assert.equal(env.RUSTUP_HOME, "/Users/me/.rustup");
+  assert.equal(env.CARGO_HOME, `${jobHome}/.cargo`, "credentials.toml is read from the job home");
+  assert.ok(env.PATH.startsWith(`${jobHome}/.cargo/bin:/Users/me/.cargo/bin:/opt/homebrew/bin`));
+  assert.equal(env.HOME, jobHome);
+  assert.equal(runnerEnv({}, jobHome).RUSTUP_HOME, undefined);
+});
+
+check("the job home starts with the folder the keychain search list is written to", () => {
+  // Without it `security list-keychains -s` exits 0 and writes nothing.
+  assert.ok(JOB_HOME_DIRS.includes("Library/Preferences"));
+  for (const dir of JOB_HOME_DIRS) assert.ok(!dir.startsWith("/") && !dir.includes(".."), dir);
+});
+
+check("serve hosts only runs of its repo that the operator caused", () => {
+  const opts = { repo: "acme/app", actors: ["operator"] };
+  const run = (extra: Partial<Parameters<typeof runRefusal>[0]> = {}) => ({
+    id: 1,
+    event: "workflow_dispatch",
+    actor: { login: "operator" },
+    triggering_actor: { login: "operator" },
+    repository: { full_name: "acme/app" },
+    head_repository: { full_name: "acme/app" },
+    ...extra,
+  });
+  assert.equal(runRefusal(run(), opts), null);
+  assert.equal(runRefusal(run({ event: "push" }), opts), null);
+  assert.equal(
+    runRefusal(run({ repository: { full_name: "Acme/App" }, actor: { login: "Operator" } }), opts),
+    null,
+    "GitHub names are case-insensitive",
+  );
+  for (const event of [
+    "pull_request",
+    "pull_request_target",
+    "schedule",
+    "workflow_run",
+    "issue_comment",
+    "repository_dispatch",
+    "",
+  ]) {
+    assert.match(runRefusal(run({ event }), opts) ?? "", /event/, event);
+  }
+  assert.match(runRefusal(run({ actor: { login: "someone" } }), opts) ?? "", /started by someone/);
+  assert.match(
+    runRefusal(run({ triggering_actor: { login: "someone" } }), opts) ?? "",
+    /re-run by someone/,
+    "a re-run by another person runs with that person's intent",
+  );
+  assert.match(
+    runRefusal(run({ head_repository: { full_name: "fork/app" } }), opts) ?? "",
+    /fork\/app/,
+  );
+  assert.match(runRefusal(run({ repository: { full_name: "acme/other" } }), opts) ?? "", /other/);
+  // A field GitHub left out never counts as a match.
+  assert.notEqual(runRefusal(run({ actor: null }), opts), null);
+  assert.notEqual(runRefusal(run({ triggering_actor: undefined }), opts), null);
+  assert.notEqual(runRefusal(run({ head_repository: null }), opts), null);
+  assert.notEqual(runRefusal(run({ repository: undefined }), opts), null);
+  // --allow-actor adds a person; it does not widen the events.
+  const wider = { repo: "acme/app", actors: ["operator", "release-bot[bot]"] };
+  const bot = {
+    actor: { login: "release-bot[bot]" },
+    triggering_actor: { login: "release-bot[bot]" },
+  };
+  assert.equal(runRefusal(run({ event: "push", ...bot }), wider), null);
+  assert.notEqual(runRefusal(run({ event: "pull_request", ...bot }), wider), null);
+  assert.notEqual(runRefusal(run(bot), opts), null);
+});
+
+check("a refused run's job on one of this serve's runners is found by runner name", () => {
+  const jobs = [
+    { name: "ios", status: "in_progress", labels: ["hatchkit-mac"], runner_name: "mac-77-1-123" },
+    { name: "old", status: "completed", labels: ["hatchkit-mac"], runner_name: "mac-77-1-123" },
+    { name: "other", status: "in_progress", labels: ["hatchkit-mac"], runner_name: "mac-99-1-5" },
+    { name: "queued", status: "queued", labels: ["hatchkit-mac"], runner_name: null },
+  ];
+  assert.deepEqual(
+    jobsOnRunners(jobs, ["mac-77-1-123"]).map((j) => j.name),
+    ["ios"],
+  );
+  assert.deepEqual(jobsOnRunners(jobs, []), []);
+});
+
+check("--allow-actor takes a login", () => {
+  for (const ok of ["operator", "a-b", "dependabot[bot]", "X1"]) assert.ok(isLogin(ok), ok);
+  for (const bad of ["", "-a", "a b", "a/b", "a;rm", "[bot]", "x".repeat(41)]) {
+    assert.ok(!isLogin(bad), bad);
+  }
 });
 
 check("the dispatched run is this actor's newest dispatch on the ref, after the dispatch", () => {

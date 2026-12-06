@@ -10,14 +10,19 @@
  * the build (artifacts, TestFlight, Steam, itch, draft releases) is the same
  * workflow as before, so it needs no change.
  *
- * The jobs run as the logged-in user. ./plan.ts → runnerEnv keeps the
- * operator's tokens out of their environment; the workflows keep their
- * signing material in RUNNER_TEMP; `serve` drops leftover temporary
- * keychains from the search list when it stops.
+ * The jobs run as the logged-in user, which is not a sandbox (./plan.ts says
+ * what a job can still reach). `serve` narrows it twice: every job gets a
+ * home directory made for this serve and removed after it, with none of the
+ * operator's tokens in its environment (runnerEnv), and only runs the
+ * operator caused are hosted (runRefusal). GitHub, not serve, assigns a
+ * queued job to a runner with the label, so serve cannot turn one job down:
+ * while a run it refuses has a job queued for the label it registers no
+ * runner at all, and a refused job that reached a runner anyway is killed.
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -34,9 +39,12 @@ import { exec } from "../utils/exec.js";
 import {
   DEFAULT_LABEL,
   isActiveRun,
+  isLogin,
   isRepoSlug,
+  JOB_HOME_DIRS,
   type JobSummary,
   jobsForLabel,
+  jobsOnRunners,
   labelProblem,
   parseFields,
   parseKeychainList,
@@ -48,6 +56,7 @@ import {
   runIdFromDispatchOutput,
   runnerEnv,
   runnerPackage,
+  runRefusal,
   scrubKeychains,
 } from "./plan.js";
 
@@ -56,8 +65,9 @@ export const MAC_RUNNER_USAGE = `Usage:
   hatchkit mac-runner on [--repo <owner/name>] [--label <label>] [--allow-public]
   hatchkit mac-runner off [--repo <owner/name>]
   hatchkit mac-runner serve [--repo <owner/name>] [--run <id>] [--parallel <n>] [--keep-work]
+                            [--allow-actor <login>]…
   hatchkit mac-runner run <workflow> [--repo <owner/name>] [--ref <ref>] [-f key=value]…
-                          [--parallel <n>] [--keep-work]
+                          [--parallel <n>] [--keep-work] [--allow-actor <login>]…
 
 mac-runner moves a repo's Apple jobs (macOS and iOS builds) from GitHub's
 macOS runners, which bill 10× Linux minutes in a private repo, to this Mac.
@@ -72,14 +82,31 @@ on      sets ${RUNNER_VARIABLE} (default label ${DEFAULT_LABEL}). Refuses a publ
 off     deletes the variable; the Apple jobs go back to GitHub.
 serve   registers a just-in-time runner for the repo and hosts the jobs queued
         for the label until the watched runs finish, then deregisters. Watches
-        --run, else every run that is queued or in progress (a tag push, an
-        agent's dispatch). Nothing runs here unless serve does.
+        --run, else every run you started that is queued or in progress (a
+        tag push, an agent's dispatch). Nothing runs here unless serve does.
 run     dispatches the workflow (gh workflow run) and serves that run.
 
+Which runs serve hosts: runs of this repo, on a commit in this repo, whose
+event is workflow_dispatch or push, started (and, if re-run, re-run) by the
+gh user. --allow-actor <login> adds a person. GitHub gives a queued job to any
+runner with the label, so while another run has a job queued for the label
+serve names that run, registers no runner and exits 1; cancel the run or
+allow its actor. A job of such a run that still reaches a runner is killed.
+
+What a job can reach: it runs niced, as this user, with HOME set to a new
+directory that serve deletes when it stops, and an environment of HOME,
+CFFIXED_USER_HOME, PATH, LANG, USER, LOGNAME, SHELL, TMPDIR and DEVELOPER_DIR
+(RUSTUP_HOME and CARGO_HOME when ~/.rustup exists). So no tool finds your SSH
+keys, gh login, npm token, hatchkit config or keychain search list where it
+looks by default, and the job's signing keychain never enters your search
+list. This is not a sandbox: a job is still a process of this user. It can
+open any of your files by full path, ask the unlocked login keychain, and
+reach what your session runs (Tailscale, Docker). For a hard boundary run
+serve in a second macOS account or a VM.
+
 --parallel runs that many jobs at once (default 1). --keep-work keeps the job
-workspaces under ~/Library/Caches/hatchkit/mac-runner (deleted by default).
-Jobs run niced, as this user, with a minimal environment (none of your
-tokens), and the Mac is kept awake while serve runs.`;
+workspaces and the job home under ~/Library/Caches/hatchkit/mac-runner
+(deleted by default). The Mac is kept awake while serve runs.`;
 
 const RUNNER_STATE_FILES = [".runner", ".credentials", ".credentials_rsaparams"];
 const TICK_MS = 10_000;
@@ -96,6 +123,7 @@ interface Flags {
   json: boolean;
   keepWork: boolean;
   allowPublic: boolean;
+  allowActors: string[];
 }
 
 function parseArgs(argv: string[]): Flags {
@@ -106,6 +134,7 @@ function parseArgs(argv: string[]): Flags {
     json: false,
     keepWork: false,
     allowPublic: false,
+    allowActors: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -123,6 +152,7 @@ function parseArgs(argv: string[]): Flags {
     else if (arg === "--json") flags.json = true;
     else if (arg === "--keep-work") flags.keepWork = true;
     else if (arg === "--allow-public") flags.allowPublic = true;
+    else if (arg === "--allow-actor") flags.allowActors.push(value());
     else if (arg.startsWith("-")) throw new Error(`Unknown flag ${arg}`);
     else flags.positional.push(arg);
   }
@@ -132,6 +162,9 @@ function parseArgs(argv: string[]): Flags {
   if (flags.run !== undefined && !/^\d+$/.test(flags.run)) {
     throw new Error("--run takes a numeric run id");
   }
+  const notLogin = flags.allowActors.find((login) => !isLogin(login));
+  if (notLogin !== undefined)
+    throw new Error(`--allow-actor takes a GitHub login, got "${notLogin}"`);
   return flags;
 }
 
@@ -422,6 +455,8 @@ interface Slot {
   dir: string;
   child: ChildProcess | null;
   runnerId: number | null;
+  /** The registered runner's name; GitHub reports it on the job it took. */
+  name: string | null;
   busy: string | null;
 }
 
@@ -487,21 +522,43 @@ async function serve(flags: Flags, onlyRun?: number): Promise<number> {
     );
   }
 
+  const me = (await gh(["api", "user", "--jq", ".login"])).trim();
+  const actors = [me, ...flags.allowActors];
+  const refusal = (run: RunDetail): string | null => runRefusal(run, { repo, actors });
+  const reported = new Set<number>();
+  const blocking = new Set<number>();
+  const reportRefused = (run: RunDetail, reason: string): void => {
+    if (reported.has(run.id)) return;
+    reported.add(run.id);
+    console.log(chalk.dim(`Not served: ${run.name} #${run.id} (${reason}).`));
+  };
+
   // Which runs to wait for. A tag push may take a few seconds to show up.
   const watched = new Map<number, RunDetail>();
   if (onlyRun !== undefined) {
-    watched.set(onlyRun, await ghApi<RunDetail>(`repos/${repo}/actions/runs/${onlyRun}`));
+    const run = await ghApi<RunDetail>(`repos/${repo}/actions/runs/${onlyRun}`);
+    const reason = refusal(run);
+    if (reason) {
+      throw new Error(
+        `Run #${onlyRun} is not served: ${reason}. serve hosts runs of ${repo} that ${actors.join(" or ")} dispatched or pushed; --allow-actor <login> adds a person.`,
+      );
+    }
+    watched.set(onlyRun, run);
   } else {
     for (let attempt = 0; attempt < 12 && watched.size === 0; attempt++) {
-      for (const run of await activeRuns(repo)) watched.set(run.id, run);
+      for (const run of await activeRuns(repo)) {
+        const reason = refusal(run);
+        if (reason) reportRefused(run, reason);
+        else watched.set(run.id, run);
+      }
       if (watched.size === 0) {
         if (attempt === 0)
-          console.log(chalk.dim("No run is queued or in progress; waiting a minute for one …"));
+          console.log(chalk.dim("No run of yours is queued or in progress; waiting a minute …"));
         await sleep(5000);
       }
     }
     if (watched.size === 0) {
-      console.log(`Nothing to serve: ${repo} has no run queued or in progress.`);
+      console.log(`Nothing to serve: ${repo} has no run of yours queued or in progress.`);
       return 0;
     }
   }
@@ -524,11 +581,24 @@ async function serve(flags: Flags, onlyRun?: number): Promise<number> {
   // token; a job installs as GitHub's runners do, with no user config.
   const npmrc = join(root, "npmrc");
   if (!existsSync(npmrc)) writeFileSync(npmrc, "");
+  // The jobs' home for this serve. See plan.ts → runnerEnv, JOB_HOME_DIRS.
+  const homesDir = join(root, "homes");
+  sweepStaleHomes(homesDir);
+  const jobHome = join(homesDir, String(process.pid));
+  rmSync(jobHome, { recursive: true, force: true });
+  for (const dir of JOB_HOME_DIRS) mkdirSync(join(jobHome, dir), { recursive: true });
+  chmodSync(jobHome, 0o700);
+  const cargoBin = join(homedir(), ".cargo", "bin");
+  const rustupHome = join(homedir(), ".rustup");
+  const rust =
+    existsSync(cargoBin) && existsSync(rustupHome) ? { cargoBin, rustupHome } : undefined;
+  const runnerNames = new Set<string>();
   const slots: Slot[] = Array.from({ length: flags.parallel }, (_, index) => ({
     index,
     dir: join(slotsDir, `${process.pid}-${index + 1}`),
     child: null,
     runnerId: null,
+    name: null,
     busy: null,
   }));
   const created = new Set<number>();
@@ -546,6 +616,7 @@ async function serve(flags: Flags, onlyRun?: number): Promise<number> {
 
   let stopping = false;
   let interrupted = false;
+  let refused = false;
   let failedStarts = 0;
   const onSigint = (): void => {
     if (interrupted) {
@@ -588,10 +659,12 @@ async function serve(flags: Flags, onlyRun?: number): Promise<number> {
     );
     created.add(jit.runner.id);
     slot.runnerId = jit.runner.id;
+    slot.name = name;
+    runnerNames.add(name);
     const child = spawn("/usr/bin/nice", ["-n", "10", "./run.sh"], {
       cwd: slot.dir,
       env: {
-        ...runnerEnv(process.env, homedir()),
+        ...runnerEnv(process.env, jobHome, rust),
         RUNNER_TOOL_CACHE: toolCache,
         NPM_CONFIG_USERCONFIG: npmrc,
         // Read by the runner like --jitconfig, without putting the
@@ -616,6 +689,7 @@ async function serve(flags: Flags, onlyRun?: number): Promise<number> {
     child.on("exit", (code) => {
       slot.child = null;
       slot.busy = null;
+      slot.name = null;
       if (code !== 0 && Date.now() - startedAt < 30_000 && !stopping) failedStarts++;
       else failedStarts = 0;
       if (slot.runnerId !== null) void deregister(repo, slot.runnerId, created);
@@ -636,6 +710,60 @@ async function serve(flags: Flags, onlyRun?: number): Promise<number> {
       if (apiFailures >= 30) {
         console.error(chalk.red("✗ GitHub has not answered for 5 minutes; stopping."));
         stopping = true;
+      }
+      // Runs serve does not host. One with a job queued for the label would
+      // get the next free runner, so serve stops offering runners; one whose
+      // job already sits on a runner of this serve loses that runner.
+      let guarded = false;
+      if (!interrupted) {
+        try {
+          for (const run of await activeRuns(repo)) {
+            const reason = refusal(run);
+            if (!reason) continue;
+            const jobs = await runJobs(repo, run.id);
+            for (const job of jobsOnRunners(jobs, [...runnerNames])) {
+              refused = true;
+              // GitHub keeps listing the job on the runner for a while after
+              // the kill; only a live runner is killed and reported.
+              const slot = slots.find((s) => s.name === job.runner_name);
+              if (!slot?.child) continue;
+              killGroup(slot.child, "SIGKILL");
+              console.error(
+                chalk.red(
+                  `✗ Killed "${job.name}" of ${run.name} #${run.id}: ${reason}. It was queued after serve last looked and ran here for some seconds; read its log at ${run.html_url}`,
+                ),
+              );
+            }
+            const queued = jobsForLabel(jobs, label).queued;
+            if (queued.length === 0) {
+              reportRefused(run, reason);
+            } else {
+              refused = true;
+              if (blocking.has(run.id)) continue;
+              blocking.add(run.id);
+              console.error(
+                chalk.red(
+                  `✗ ${run.name} #${run.id} has ${queued.join(", ")} queued for ${label}, and serve does not host it: ${reason}. The next runner here would take it, so no runner is offered.`,
+                ),
+              );
+              console.error(
+                chalk.dim(
+                  `  gh run cancel ${run.id} --repo ${repo}   or   --allow-actor <login> when the run is trusted`,
+                ),
+              );
+            }
+          }
+          guarded = true;
+        } catch (err) {
+          apiFailures++;
+          if (apiFailures === 1)
+            console.error(chalk.yellow(`! ${(err as Error).message}; retrying`));
+        }
+        if (refused) {
+          stopping = true;
+          // A runner that is only listening must not take the job meanwhile.
+          for (const slot of slots) if (!slot.busy) killGroup(slot.child, "SIGKILL");
+        }
       }
       if (!stopping) {
         try {
@@ -665,7 +793,8 @@ async function serve(flags: Flags, onlyRun?: number): Promise<number> {
         const line = `Waiting for ${busy.map((s) => s.busy).join(", ")} to finish …`;
         if (line !== lastLine) console.log(chalk.dim(line));
         lastLine = line;
-      } else {
+      } else if (guarded) {
+        // Without an answer about the other runs, no new runner this tick.
         for (const slot of slots) {
           if (slot.child) continue;
           try {
@@ -688,14 +817,16 @@ async function serve(flags: Flags, onlyRun?: number): Promise<number> {
     await Promise.all([...created].map((id) => deregister(repo, id, created)));
     await scrubLeftoverKeychains(root);
     if (flags.keepWork) {
-      console.log(chalk.dim(`Kept the job workspaces in ${slotsDir}.`));
+      console.log(chalk.dim(`Kept the job workspaces in ${slotsDir} and the job home ${jobHome}.`));
     } else {
       for (const slot of slots) rmSync(slot.dir, { recursive: true, force: true });
+      rmSync(jobHome, { recursive: true, force: true });
     }
     caffeinate.kill();
   }
 
   if (interrupted) return 130;
+  if (refused) return 1;
   const failed = [...finished.values()].filter((r) => r.conclusion !== "success");
   return failed.length > 0 ? 1 : 0;
 }
@@ -723,6 +854,22 @@ function killGroup(child: ChildProcess | null, signal: NodeJS.Signals): void {
     process.kill(-child.pid, signal);
   } catch {
     // Already gone.
+  }
+}
+
+/** Job homes of a serve that was killed before its cleanup. A home is named
+ *  after its serve's pid; one whose process is gone is removed. */
+function sweepStaleHomes(homesDir: string): void {
+  if (!existsSync(homesDir)) return;
+  for (const entry of readdirSync(homesDir)) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      process.kill(Number(entry), 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+        rmSync(join(homesDir, entry), { recursive: true, force: true });
+      }
+    }
   }
 }
 

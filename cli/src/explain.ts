@@ -100,7 +100,7 @@ const MODEL: ExplainModel = {
       name: "hatchkit mac-runner status|on|off|serve [--run <id>]|run <workflow> [--repo <owner/name>]",
       summary:
         "Run a repo's Apple jobs (macOS and iOS builds) on this Mac instead of GitHub's macOS runners, which bill 10x Linux minutes in a private repo. The jobs read the repo variable APPLE_RUNNER: unset, they run on GitHub; set to a label, they wait for this Mac. Artifacts, TestFlight, Steam, itch and draft releases stay in the same workflow.",
-      when: "`on` once per private repo (it refuses a public one: a fork's pull request could run code here, and public macOS minutes are free). Then `run <workflow>` dispatches and hosts the run, or `serve` hosts what a tag push or an agent queued. A just-in-time runner exists only while serve runs; a job nobody serves fails after 24 hours. `off` sends the jobs back to GitHub.",
+      when: "`on` once per private repo (it refuses a public one: a fork's pull request could run code here, and public macOS minutes are free). Then `run <workflow>` dispatches and hosts the run, or `serve` hosts the runs the gh user pushed or dispatched (other runs are refused; `--allow-actor <login>` adds a person). A just-in-time runner exists only while serve runs; a job nobody serves fails after 24 hours. Jobs get a throwaway home directory and none of the operator's tokens, but run as the operator's user: not a sandbox. `off` sends the jobs back to GitHub.",
     },
     {
       name: "hatchkit migrate-client [--dry-run|--repo-only|--rollback|--cleanup]",

@@ -225,8 +225,18 @@ rotation URL, scopes, and `hatchkit config add <provider>` command.
   'macos-15' }}`; `on` sets the variable (refuses a public repo), `serve`
   registers a just-in-time runner only while it runs and hosts the queued
   jobs until the watched runs finish, `run` dispatches and serves. A job
-  nobody serves fails after 24 h. Jobs get a minimal environment (no
-  operator tokens). See `cli/src/mac-runner/`.
+  nobody serves fails after 24 h. `serve` hosts only runs of that repo
+  (no fork commit) with event `workflow_dispatch` or `push`, started and
+  re-run by the `gh` user (`--allow-actor <login>` adds a person); while
+  another run has a job queued for the label it offers no runner and exits
+  1, and kills a refused job that reached a runner. Jobs get a throwaway
+  home per serve (`HOME` + `CFFIXED_USER_HOME`, removed after) and no
+  operator tokens, so no default lookup finds the operator's gh login, git
+  or npm config, hatchkit config or keychain search list. Not a sandbox:
+  same user, so files by full path, `ssh` (reads the account's `~/.ssh`),
+  the unlocked login keychain, Tailscale and Docker stay reachable; a hard
+  boundary is a second macOS account or a VM (docs). See
+  `cli/src/mac-runner/plan.ts` (`runnerEnv`, `runRefusal`).
 - `hatchkit infra plan|apply|output <stack>`: run hatchkit's own Terraform
   stacks (today `ota-updates`, the Capacitor live-update endpoint at
   ota.ricoslabs.com, code in `infra/ota-updates/`). Each run mints a 1 h
