@@ -5,6 +5,7 @@ import morgan from "morgan";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { toNodeHandler } from "better-auth/node";
 import { getAuth } from "./auth/auth.js";
+import { stampClientIp } from "./auth/client-ip.js";
 import { appRouter } from "./trpc/router.js";
 import { createContext } from "./trpc/context.js";
 import { handleStripeWebhook } from "./services/stripe.js";
@@ -54,6 +55,9 @@ export function createApp(options: { accessLogStream?: { write(message: string):
   app.all("/api/auth/{*any}", (req, res, next) => {
     try {
       const auth = getAuth();
+      // better-auth rate-limits by client address and reads it from this
+      // header alone. Stamp it from the socket first: see auth/client-ip.ts.
+      stampClientIp(req);
       return toNodeHandler(auth)(req, res);
     } catch (err) {
       next(err);

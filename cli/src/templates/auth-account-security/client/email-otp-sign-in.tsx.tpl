@@ -22,14 +22,26 @@
 import * as React from "react";
 import { authClient } from "@/lib/auth-client";
 
+/** better-auth's "first step accepted, now the second factor" answer. Read
+ *  structurally: the client's result type does not carry the field. */
+const asksForSecondFactor = (data: unknown): boolean =>
+  typeof data === "object" &&
+  data !== null &&
+  (data as { twoFactorRedirect?: unknown }).twoFactorRedirect === true;
+
 export function EmailOtpSignIn({
   mailConfigured,
   onSignedIn,
+  onTwoFactor,
 }: {
   /** `health.check`'s `authConfig.emailVerificationRequired`; undefined while
    *  loading. Used only to word the confirmation honestly. */
   mailConfigured: boolean | undefined;
   onSignedIn: () => void | Promise<void>;
+  /** The account has two-factor on: no session exists yet and the challenge
+   *  cookie is set. The page shows its code prompt. Without this prop the
+   *  form says to sign in with the password instead. */
+  onTwoFactor?: () => void;
 }): React.JSX.Element {
   const [step, setStep] = React.useState<"email" | "code">("email");
   const [email, setEmail] = React.useState("");
@@ -58,12 +70,19 @@ export function EmailOtpSignIn({
     event.preventDefault();
     setError("");
     setBusy(true);
-    const { error: refusal } = await authClient.signIn
+    const { data, error: refusal } = await authClient.signIn
       .emailOtp({ email, otp: code.replace(/\s+/g, "") })
-      .catch(() => ({ error: { code: "FAILED" } }));
+      .catch(() => ({ data: null, error: { code: "FAILED" } }));
     if (refusal) {
       setBusy(false);
       setError("That code is not valid, or it has expired.");
+      return;
+    }
+    if (asksForSecondFactor(data)) {
+      // The mailed code was right, and it is not enough for this account.
+      setBusy(false);
+      if (onTwoFactor) onTwoFactor();
+      else setError("This account uses two-factor authentication. Sign in with your password.");
       return;
     }
     await onSignedIn();

@@ -349,6 +349,15 @@ Key paths:
   silently — `bearer()` must be registered after every plugin that can
   replace the session — and `cli/test-auth-account-security.ts` pins it by
   reading the GENERATED `auth.ts`.
+- `cli/src/features/auth-hardening/`: operational module (create + every
+  `update`) for sign-in rules that span features. Merges duplicate
+  `plugins:` / `hooks:` keys in the generated `auth.ts` (`merge-config.ts`;
+  two `hooks:` keys drop `organizationLockdown`), and gives older projects
+  the client-address stamp for the rate limit, the second-factor hook for
+  mailed-code, mailed-link and Steam sign-ins, the public API's rows in
+  the account-deletion cascade, and the device-approval page that asks
+  before it approves (only while that page is still the generated one). Test `test-auth-hardening.ts` scaffolds a
+  project and reads the generated files.
 - `cli/src/features/client-core/`: opt-in host-free client kit (offline queue,
   sync client, client/server version handshake). Additive via `hatchkit update`.
   `markers.ts` holds the convention that keeps the create-time strip from

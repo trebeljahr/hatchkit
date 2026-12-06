@@ -401,7 +401,10 @@ Things that fail quietly if changed:
 - **`exposedHeaders: ["set-auth-token"]` in `app.ts` is load-bearing.** Without
   it a cross-origin client signs in and can't read the token it was issued.
 - **Nothing here writes a `plugins:` key.** Three other features add one to
-  `betterAuth({ … })`, and a second is a duplicate object key.
+  `betterAuth({ … })`, and a second is a duplicate object key. `hatchkit
+  create` and `hatchkit update` merge duplicates of `plugins:` and `hooks:`
+  into one; a hand edit that adds a second key is not merged until the next
+  `update`.
 
 <!-- hatchkit:if client-core -->
 Sign-in helpers for a host with no cookie jar are in `@starter/core`'s
@@ -864,7 +867,8 @@ better-auth's organization plugin stays installed for its tables
 `activeOrganizationId`) and for the server-side `auth.api.createOrganization`
 the signup hook calls, but **every `/api/auth/organization/*` request that
 arrives over HTTP answers 404** (`auth/organization-lockdown.ts`, wired as
-the instance's one `hooks.before`). Those endpoints write `member` and never
+the instance's `hooks.before`; with a second handler, both go through
+`composeAuthHooks` in `auth/compose-hooks.ts`, lockdown first). Those endpoints write `member` and never
 `WorkspaceMember`, and they accept roles this app's rules refuse — each one
 was a way around the rules below. `tests/organization-http-lockdown.test.ts`
 hits all of them against the real library.
@@ -1347,6 +1351,20 @@ packages/shared/src/
   first. The server caps a frame at `MAX_ROOM_FRAME_BYTES` (16 KiB).
 <!-- hatchkit:endif -->
 <!-- hatchkit:if server -->
+## Sign-in rate limit and the client address
+
+better-auth rate-limits by client address and reads it from request headers
+only. `app.ts` calls `stampClientIp(req)` just before better-auth's handler,
+and `auth.ts` sets `advanced.ipAddress` to the one header that call writes
+(`auth/client-ip.ts`). Keep both: the option without the stamp leaves
+better-auth with no address, and its default (`x-forwarded-for`, single
+value only) puts every visitor behind Cloudflare and Traefik in one bucket.
+
+`cf-connecting-ip` is believed only when the address Traefik appended to
+`x-forwarded-for` is in Cloudflare's ranges, listed in that file. A client
+that reaches Traefik directly cannot choose its address. The file assumes one
+proxy of your own, like `app.set("trust proxy", 1)`.
+
 ## Critical Middleware Ordering (Express)
 
 The order in `app.ts` is load-bearing. Do not rearrange:

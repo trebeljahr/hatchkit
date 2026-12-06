@@ -7,7 +7,7 @@
  * answer is passed in, which is what lets a test build a better-auth instance
  * with no server environment at all.
  *
- * Four things here fail quietly if they are changed:
+ * Five things here fail quietly if they are changed:
  *
  * - **`twoFactorPlugin()` must be registered BEFORE `bearer()`** (and before
  *   nothing else matters, but bearer must come after every plugin that can
@@ -30,6 +30,12 @@
  *   complete the challenge with this configuration. Carrying the challenge in
  *   a header is the follow-up for native clients, not a switch here.
  *
+ * - **Every sign-in method that proves one thing asks for the second
+ *   factor.** better-auth's plugin watches the password paths only; a mailed
+ *   code, a mailed link and Steam would sign a two-factor account straight
+ *   in. `twoFactorPlugin()` adds the hook that stops them
+ *   (`SECOND_FACTOR_SIGN_IN_PATHS`).
+ *
  * - **Email verification is required only when mail can actually be
  *   delivered.** A self-host with no transport would otherwise lock every new
  *   account out behind a link that only ever reaches the server log.
@@ -40,6 +46,8 @@
  */
 
 import { createAuthMiddleware } from "better-auth/api";
+import { deleteSessionCookie } from "better-auth/cookies";
+import { generateRandomString } from "better-auth/crypto";
 import { emailOTP } from "better-auth/plugins/email-otp";
 import { magicLink } from "better-auth/plugins/magic-link";
 import { twoFactor } from "better-auth/plugins/two-factor";
@@ -90,7 +98,122 @@ export function resolveAuthConfig(source: {
  *   choice — see `emailOtpPlugin` below.
  */
 export function twoFactorPlugin(): ReturnType<typeof twoFactor> {
-  return twoFactor({ issuer: TWO_FACTOR_ISSUER });
+  const plugin = twoFactor({ issuer: TWO_FACTOR_ISSUER });
+  return {
+    ...plugin,
+    hooks: {
+      ...plugin.hooks,
+      after: [
+        ...(plugin.hooks?.after ?? []),
+        {
+          matcher: (ctx: { path?: string }) => SECOND_FACTOR_SIGN_IN_PATHS.has(ctx.path ?? ""),
+          handler: challengeOtherSignIns,
+        },
+      ],
+    },
+  } as ReturnType<typeof twoFactor>;
+}
+
+/**
+ * Sign-in endpoints that prove ONE thing and that better-auth's two-factor
+ * plugin does not watch.
+ *
+ * The plugin challenges three paths only: `/sign-in/email`,
+ * `/sign-in/username` and `/sign-in/phone-number`. Every other endpoint that
+ * creates a session signs a two-factor account straight in. For a code or a
+ * link sent by mail that is a way around the second factor for anybody who
+ * can read the mailbox, which is the same person a password reset already
+ * reaches. Steam's callback is listed for the same reason: one outside
+ * account, nothing else.
+ *
+ * Add a path here when you add a sign-in method that proves one thing. A
+ * path that is not registered costs nothing. Not listed, on purpose:
+ * passkeys (the device checks the person itself) and the OAuth providers
+ * (better-auth leaves the second factor to the provider; list `/callback/:id`
+ * and `/oauth2/callback/:providerId` to challenge those sign-ins as well).
+ */
+export const SECOND_FACTOR_SIGN_IN_PATHS: ReadonlySet<string> = new Set([
+  "/sign-in/email-otp",
+  "/magic-link/verify",
+  "/steam/callback",
+]);
+
+/** `?challenge=two-factor` on the login page: a redirect sign-in (a mailed
+ *  link, Steam) stopped at the second factor, and the challenge cookie is set. */
+export const TWO_FACTOR_CHALLENGE_PARAM = "challenge";
+export const TWO_FACTOR_CHALLENGE_VALUE = "two-factor";
+
+/** How long a challenge can be answered. The plugin's own default. */
+const TWO_FACTOR_CHALLENGE_SECONDS = 600;
+
+/**
+ * Give the paths above the same answer a password sign-in gets.
+ *
+ * The endpoint has already created a session. For an account with two-factor
+ * on, this deletes it, expires its cookie and starts the plugin's challenge:
+ * the signed `two_factor` cookie plus the two verification rows that
+ * `/two-factor/verify-totp` and `/two-factor/verify-backup-code` read. The
+ * row names are the plugin's (better-auth 1.7); if an upgrade renames them
+ * the challenge cannot be answered and these methods stop signing two-factor
+ * accounts in, which is the safe direction. `tests/second-factor.test.ts`
+ * answers a challenge against the real library and fails first.
+ *
+ * A "trusted device" cookie is not honoured here: these methods always ask.
+ *
+ * A JSON endpoint answers `{ twoFactorRedirect: true }`, like the plugin. An
+ * endpoint that was about to redirect goes to the login page of the same
+ * origin instead, with `?challenge=two-factor` and the original target as
+ * `next`.
+ *
+ * Runs inside the two-factor plugin's own hooks, so it sits where that plugin
+ * sits in the order: ahead of bearer(), which then sees an expired cookie
+ * and issues no token.
+ */
+const challengeOtherSignIns = createAuthMiddleware(async (ctx) => {
+  const data = ctx.context.newSession;
+  const user = data?.user as { id: string; twoFactorEnabled?: boolean } | undefined;
+  if (!data || !user?.twoFactorEnabled) return;
+
+  deleteSessionCookie(ctx, true);
+  await ctx.context.internalAdapter.deleteSession(data.session.token);
+  ctx.context.setNewSession(null);
+
+  const cookie = ctx.context.createAuthCookie("two_factor", {
+    maxAge: TWO_FACTOR_CHALLENGE_SECONDS,
+  });
+  const identifier = `2fa-${generateRandomString(20)}`;
+  const expiresAt = new Date(Date.now() + TWO_FACTOR_CHALLENGE_SECONDS * 1000);
+  await ctx.context.internalAdapter.createVerificationValue({
+    value: user.id,
+    identifier,
+    expiresAt,
+  });
+  await ctx.context.internalAdapter.createVerificationValue({
+    value: "0",
+    identifier: `2fa-attempts-${identifier}`,
+    expiresAt,
+  });
+  await ctx.setSignedCookie(cookie.name, identifier, ctx.context.secret, cookie.attributes);
+
+  const target = redirectTarget(ctx.context.responseHeaders?.get("location"));
+  if (target) throw ctx.redirect(target);
+  return ctx.json({ twoFactorRedirect: true, twoFactorMethods: ["totp"] });
+});
+
+/** The login page of the origin a sign-in was about to land on, carrying
+ *  the challenge marker and where to go afterwards. Null for no redirect. */
+export function redirectTarget(location: string | null | undefined): string | null {
+  if (!location) return null;
+  let landing: URL;
+  try {
+    landing = new URL(location);
+  } catch {
+    return null;
+  }
+  const login = new URL("/login", landing.origin);
+  login.searchParams.set(TWO_FACTOR_CHALLENGE_PARAM, TWO_FACTOR_CHALLENGE_VALUE);
+  login.searchParams.set("next", landing.pathname + landing.search);
+  return login.href;
 }
 
 /** A message this module hands to the transport. Deliberately plain: the

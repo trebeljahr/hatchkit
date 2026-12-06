@@ -95,6 +95,7 @@
     "test:signing-rewriter": "node scripts/test.mjs test-signing-rewriter.ts",
     "test:signing-asc": "node scripts/test.mjs test-signing-asc.ts",
     "test:auth-account-security": "node scripts/test.mjs test-auth-account-security.ts",
+    "test:auth-hardening": "node scripts/test.mjs test-auth-hardening.ts",
     "test:signing-stepper": "node scripts/test.mjs test-signing-stepper.ts",
     "test:signing-workflow-writer": "node scripts/test.mjs test-signing-workflow-writer.ts",
     "test:release-channels": "node scripts/test.mjs test-release-channels.ts",

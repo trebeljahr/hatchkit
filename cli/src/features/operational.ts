@@ -1,7 +1,7 @@
 /*
  * cli/src/features/operational.ts — the operational layer, as one call.
  *
- * Eight modules, each answering one question a deployed project
+ * Nine modules, each answering one question a deployed project
  * eventually asks:
  *
  *   · verified-deploy    — did the thing I just built actually land, and
@@ -19,6 +19,8 @@
  *                          carry?
  *   · site-basics        — can search engines and link previews read the
  *                          site, and does analytics count it?
+ *   · auth-hardening     — do the sign-in rules still hold with every
+ *                          feature that edited auth.ts applied together?
  *
  * Why they are applied here rather than registered in `contract.ts`:
  * see the header of operational-context.ts. In short, they are not
@@ -35,6 +37,7 @@ import { isTopology } from "../deploy/routing.js";
 import type { Surface } from "../prompts.js";
 import type { ProjectIdentifiers } from "../scaffold/identifiers.js";
 import type { ProjectManifest } from "../scaffold/manifest.js";
+import { applyAuthHardening } from "./auth-hardening/index.js";
 import { FeatureLedger } from "./contract.js";
 import { applyDeployRecovery } from "./deploy-recovery/index.js";
 import { applyDocsInClient } from "./docs-in-client/index.js";
@@ -73,7 +76,8 @@ export interface OperationalModule {
  * the constraints the rest assume. The client-side modules come last:
  * none is load-bearing for a deploy that works. `site-basics` follows
  * `docs-in-client` because both can write the robots file and the docs
- * version (which names both sitemaps) has to win.
+ * version (which names both sitemaps) has to win. `auth-hardening` is
+ * last and touches only the server's auth files.
  */
 export const OPERATIONAL_MODULES: readonly OperationalModule[] = [
   { id: "verified-deploy", label: "verified deploy + rollback", apply: applyVerifiedDeploy },
@@ -84,6 +88,7 @@ export const OPERATIONAL_MODULES: readonly OperationalModule[] = [
   { id: "deploy-recovery", label: "deploy recovery in an open tab", apply: applyDeployRecovery },
   { id: "error-reporting", label: "client error reporting", apply: applyErrorReporting },
   { id: "site-basics", label: "search + analytics basics", apply: applySiteBasics },
+  { id: "auth-hardening", label: "sign-in hardening", apply: applyAuthHardening },
 ] as const;
 
 export interface OperationalModuleOutcome {

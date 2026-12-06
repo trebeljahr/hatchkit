@@ -83,6 +83,13 @@ const FILES_BY_OPTION: Record<AuthSecurityOption, readonly AuthSecurityFile[]> =
       template: "client/settings-two-factor.tsx",
       target: "packages/client/src/components/settings/two-factor.tsx",
     },
+    // Runs the real library: a mailed code, a mailed link and a redirect
+    // sign-in must stop at the second factor, and the challenge they start
+    // must be answerable through the plugin's own endpoint.
+    {
+      template: "server/second-factor.test.ts",
+      target: "packages/server/src/tests/second-factor.test.ts",
+    },
   ],
   "email-verification": [
     {

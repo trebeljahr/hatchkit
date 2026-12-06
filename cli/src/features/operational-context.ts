@@ -66,7 +66,8 @@ export type OperationalModuleId =
   | "docs-in-client"
   | "deploy-recovery"
   | "error-reporting"
-  | "site-basics";
+  | "site-basics"
+  | "auth-hardening";
 
 /**
  * What a module needs to know about the project it is writing into.

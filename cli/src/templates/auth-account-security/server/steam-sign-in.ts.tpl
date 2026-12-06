@@ -34,6 +34,10 @@
  * - **A new Steam account gets a placeholder address** under `steam.invalid`,
  *   a domain that can never receive mail. Signing up or changing an email to
  *   that domain is refused, so nobody can squat a Steam player's address.
+ * - **A two-factor account is not signed in here.** `/steam/callback` is in
+ *   `SECOND_FACTOR_SIGN_IN_PATHS` (auth/account-security.ts): the hook there
+ *   deletes the session this file made and sends the browser to the login
+ *   page for the code. Rename the path and that stops, without an error.
  * - **Browser only.** The flow ends in a redirect that sets a cookie, which a
  *   native shell can neither follow back nor hold. Steam's desktop SDK
  *   tickets are a different flow and are not handled here.
@@ -208,7 +212,15 @@ type InternalAdapter = {
   findVerificationValue(identifier: string): Promise<VerificationRow | null>;
   deleteVerificationValue(id: string): Promise<unknown>;
   consumeVerificationValue?: (identifier: string) => Promise<VerificationRow | null>;
-  findAccountByProviderId(accountId: string, providerId: string): Promise<{ userId: string } | null>;
+  // better-auth 1.7 renamed the lookup; both are optional so either works.
+  findAccountByKey?: (key: {
+    providerId: string;
+    accountId: string;
+  }) => Promise<{ userId: string } | null>;
+  findAccountByProviderId?: (
+    accountId: string,
+    providerId: string,
+  ) => Promise<{ userId: string } | null>;
   linkAccount(account: { userId: string; providerId: string; accountId: string }): Promise<unknown>;
   createOAuthUser(
     user: { email: string; emailVerified: boolean; name: string; image?: string },
@@ -226,6 +238,21 @@ type VerificationRow = { id: string; value: string; expiresAt: Date | string };
 type Ctx = any;
 
 const adapterOf = (ctx: Ctx): InternalAdapter => ctx.context.internalAdapter as InternalAdapter;
+
+/** The account row for a Steam ID, or null. Fails closed: with neither
+ *  lookup present the sign-in stops rather than creating a second account. */
+async function findSteamAccount(
+  adapter: InternalAdapter,
+  steamId: string,
+): Promise<{ userId: string } | null> {
+  if (typeof adapter.findAccountByKey === "function") {
+    return adapter.findAccountByKey({ providerId: "steam", accountId: steamId });
+  }
+  if (typeof adapter.findAccountByProviderId === "function") {
+    return adapter.findAccountByProviderId(steamId, "steam");
+  }
+  throw new Error("better-auth's internal adapter has no account lookup this plugin knows");
+}
 
 /** Store a single-use value in better-auth's verification table, which every
  *  database adapter has — no collection of this plugin's own. */
@@ -384,7 +411,7 @@ export function steamSignInPlugin(env: Env = process.env): BetterAuthPlugin {
         }
 
         const adapter = adapterOf(ctx);
-        const existing = await adapter.findAccountByProviderId(steamId, "steam");
+        const existing = await findSteamAccount(adapter, steamId);
 
         if (flow.intent === "link") {
           const current = await getSessionFromCtx(ctx);

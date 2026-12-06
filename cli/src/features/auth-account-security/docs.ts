@@ -139,6 +139,28 @@ export function renderAuthSecurityDocs(input: AuthSecurityDocsInput): string {
     "",
   );
 
+  if (plan.options.includes("two-factor")) {
+    lines.push(
+      `### Every sign-in that proves one thing asks for the second factor`,
+      "",
+      `better-auth's two-factor plugin challenges the password paths only (\`/sign-in/email\`,`,
+      `\`/sign-in/username\`, \`/sign-in/phone-number\`). A code or a link sent by mail, and`,
+      `Steam's callback, create the session in their own handlers, so without help they sign a`,
+      `two-factor account straight in. \`twoFactorPlugin()\` in \`auth/account-security.ts\` adds a`,
+      `hook for the paths in \`SECOND_FACTOR_SIGN_IN_PATHS\`: it deletes that session and starts`,
+      `the same challenge a password sign-in gets. A JSON endpoint answers`,
+      `\`{ twoFactorRedirect: true }\`; a redirect goes to \`/login?challenge=two-factor&next=…\`,`,
+      `and the login page shows the code prompt for that parameter.`,
+      "",
+      `Add a path to the list when you add a sign-in method that proves one thing. Passkeys are`,
+      `not listed (the device checks the person). The OAuth providers are not listed either:`,
+      `the second factor is the provider's. List \`/callback/:id\` and`,
+      `\`/oauth2/callback/:providerId\` to challenge those sign-ins too.`,
+      `\`tests/second-factor.test.ts\` runs the hook against the real library.`,
+      "",
+    );
+  }
+
   if (plan.options.includes("email-verification")) {
     lines.push(
       `### Email verification and existing accounts`,

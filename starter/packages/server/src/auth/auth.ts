@@ -1,3 +1,4 @@
+import { AUTH_IP_ADDRESS_OPTIONS } from "./client-ip.js";
 import { logAuthLink, requireEmailVerification } from "./link-policy.js";
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
@@ -26,6 +27,11 @@ export async function initAuth(): Promise<void> {
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
     trustedOrigins: getTrustedOrigins(),
+
+    // The client address for the rate limit comes from one header that
+    // app.ts stamps from the socket. Without this, everybody behind
+    // Cloudflare and Traefik shares one bucket. See auth/client-ip.ts.
+    advanced: { ipAddress: AUTH_IP_ADDRESS_OPTIONS },
 
     emailAndPassword: {
       enabled: true,

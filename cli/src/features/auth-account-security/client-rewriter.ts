@@ -220,14 +220,36 @@ export function rewriteLoginPage(source: string, options: LoginPageRewriteOption
     "signIn",
     ...(options.wantsTwoFactor ? ["authClient", "isTwoFactorChallenge"] : []),
   ];
-  let out = source.replace(
+  let out = source;
+  if (options.wantsTwoFactor) {
+    out = out.replace(
+      /import \{ useState \} from "react";\n/,
+      `import { useState, useSyncExternalStore } from "react";\n`,
+    );
+  }
+  out = out.replace(
     /import \{ signIn \} from "@\/lib\/auth-client";\n/,
     `import { ${authClientNames.join(", ")} } from "@/lib/auth-client";\n${imports.join("\n")}\n`,
   );
 
   const stateLines: string[] = [];
   if (options.wantsTwoFactor) {
-    stateLines.push(`  const [step, setStep] = useState<"password" | "two-factor">("password");`);
+    stateLines.push(
+      `  // null until somebody acts: the step then follows the URL. A sign-in that`,
+      `  // ends in a redirect (a mailed link, Steam) and stopped at the second`,
+      `  // factor arrives as ?challenge=two-factor with the challenge cookie set.`,
+      `  // Read through useSyncExternalStore because the prerendered page has no`,
+      `  // URL, and its server snapshot keeps hydration on the password form.`,
+      `  const [chosenStep, setStep] = useState<"password" | "two-factor" | null>(null);`,
+      `  const challenged = useSyncExternalStore(`,
+      `    () => () => undefined,`,
+      `    () =>`,
+      `      new URLSearchParams(window.location.search).get("challenge") === "two-factor" &&`,
+      `      !isTokenShell(),`,
+      `    () => false,`,
+      `  );`,
+      `  const step = chosenStep ?? (challenged ? "two-factor" : "password");`,
+    );
   }
   if (needsHealth) {
     stateLines.push(
@@ -298,7 +320,7 @@ export function rewriteLoginPage(source: string, options: LoginPageRewriteOption
   if (options.wantsGoogle) extras.push("<GoogleSignInButton />");
   if (options.wantsEmailOtp) {
     extras.push(
-      "<EmailOtpSignIn\n            mailConfigured={mailConfigured}\n            onSignedIn={() => {\n              router.replace(safeNextFromSearch(window.location.search) ?? POST_AUTH_REDIRECT);\n            }}\n          />",
+      `<EmailOtpSignIn\n            mailConfigured={mailConfigured}\n            onSignedIn={() => {\n              router.replace(safeNextFromSearch(window.location.search) ?? POST_AUTH_REDIRECT);\n            }}${options.wantsTwoFactor ? '\n            onTwoFactor={() => setStep("two-factor")}' : ""}\n          />`,
     );
   }
   if (options.wantsMagicLink) extras.push("<MagicLinkSignIn mailConfigured={mailConfigured} />");

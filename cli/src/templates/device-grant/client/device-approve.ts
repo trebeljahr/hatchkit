@@ -54,6 +54,7 @@ const claimedStatus = (result: AuthResult): string | null => {
 type DeviceClient = {
   device: ((input: { query: { user_code: string } }) => Promise<AuthResult>) & {
     approve: (input: { userCode: string }) => Promise<AuthResult>;
+    deny: (input: { userCode: string }) => Promise<AuthResult>;
   };
 };
 
@@ -89,6 +90,62 @@ export const approveDeviceCode = async (
       if (!again.error && claimedStatus(again) === "approved") return { ok: true };
     }
     return { ok: false, stage: "decide", error: result.error };
+  } catch {
+    return { ok: false, stage: "network" };
+  }
+};
+
+/** What a pending code asks for, as the server recorded it. */
+export type DeviceRequest = {
+  /** The id the waiting client registered under. Chosen by that client from
+   *  the server's allowlist, so it names a KIND of client, not a device. */
+  clientId: string | null;
+  scope: string | null;
+  status: string | null;
+};
+
+export type DeviceReviewResult =
+  | { ok: true; request: DeviceRequest }
+  | { ok: false; stage: "claim"; error: DeviceAuthError }
+  | { ok: false; stage: "network" };
+
+const field = (data: unknown, key: string): string | null => {
+  if (typeof data !== "object" || data === null) return null;
+  const value = (data as Record<string, unknown>)[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+};
+
+/**
+ * Look at a code WITHOUT approving it.
+ *
+ * This is the claim: the server ties the code to this session and, to this
+ * session only, says which client asked. Nothing is granted yet. The page
+ * shows the answer and waits for a decision. Never throws.
+ */
+export const reviewDeviceCode = async (userCode: string): Promise<DeviceReviewResult> => {
+  try {
+    const claimed = await claim(userCode);
+    if (claimed.error) return { ok: false, stage: "claim", error: claimed.error };
+    return {
+      ok: true,
+      request: {
+        clientId: field(claimed.data, "client_id"),
+        scope: field(claimed.data, "scope"),
+        status: claimedStatus(claimed),
+      },
+    };
+  } catch {
+    return { ok: false, stage: "network" };
+  }
+};
+
+/** Refuse a code. The waiting client is told `access_denied` and gets no
+ *  session. Never throws. */
+export const denyDeviceCode = async (userCode: string): Promise<DeviceCodeResult> => {
+  try {
+    const result = await client().device.deny({ userCode });
+    if (result.error) return { ok: false, stage: "decide", error: result.error };
+    return { ok: true };
   } catch {
     return { ok: false, stage: "network" };
   }
