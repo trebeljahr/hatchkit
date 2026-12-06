@@ -327,3 +327,9 @@ variable "s3_bucket_acl" {
   type        = string
   default     = "private"
 }
+
+variable "dns_allow_overwrite" {
+  description = "Let this apply replace existing Cloudflare records of the project's names that are not in its state. hatchkit sets it per run, after the operator agreed to the records it listed."
+  type        = bool
+  default     = false
+}

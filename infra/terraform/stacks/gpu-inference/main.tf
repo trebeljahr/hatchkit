@@ -222,6 +222,8 @@ module "dns_cloudflare" {
   ipv6       = hcloud_server.main.ipv6_address
   ttl        = var.dns_ttl
   proxied    = var.cloudflare_proxied
+
+  allow_overwrite = var.dns_allow_overwrite
 }
 
 # ---------------------------------------------------------------------------

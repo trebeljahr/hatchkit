@@ -155,7 +155,7 @@ hatchkit create --yes --name blog --domain blog.example.com \
 4. `git init` + first commit + GitHub repo.
 5. Optionally provisions GlitchTip/Plausible, Listmonk + SES, Email Routing, and Search Console via the same path as `hatchkit add`.
 6. Generates Terraform tfvars + Coolify `.env`.
-7. Runs Terraform (DNS + optionally server).
+7. Runs Terraform (DNS + optionally server). The plan is shown first. In a terminal hatchkit asks before it applies. When the plan would create a DNS record whose name and type already exist in the zone, hatchkit lists each one with its current content and replaces it only after you agree (without a terminal: `HATCHKIT_DNS_TAKE_OVER=1`). The saved plan holds your tokens; it is written to a private temporary directory and deleted when the step ends.
 8. Runs Coolify app setup and pushes the dotenvx private key.
 9. With GlitchTip selected, writes the DSN to `SENTRY_DSN` on the server's Coolify app and to the `NEXT_PUBLIC_SENTRY_DSN` repo variable, then pushes the first commit. The first build and the first boot read it. See [GlitchTip DSN delivery](#glitchtip-dsn-delivery).
 10. Deploys ML services and prints env endpoints to set.

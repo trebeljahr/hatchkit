@@ -31,4 +31,6 @@ module "dns" {
   ipv6       = var.target_ipv6
   ttl        = var.dns_ttl
   proxied    = var.cloudflare_proxied
+
+  allow_overwrite = var.dns_allow_overwrite
 }

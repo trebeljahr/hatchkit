@@ -1,5 +1,5 @@
 import { promises as dnsPromises } from "node:dns";
-import { select } from "@inquirer/prompts";
+import { confirm, select } from "@inquirer/prompts";
 import chalk from "chalk";
 import {
   type DnsConfig,
@@ -10,9 +10,14 @@ import {
 } from "../config.js";
 import type { ProjectConfig } from "../prompts.js";
 import { resolveStackDir } from "../scaffold/infra.js";
-import { CloudflareApi, type CloudflareZone } from "../utils/cloudflare-api.js";
+import {
+  type CfDnsRecordType,
+  CloudflareApi,
+  type CloudflareZone,
+} from "../utils/cloudflare-api.js";
 import { exec, execStream } from "../utils/exec.js";
 import { InwxApi } from "../utils/inwx-api.js";
+import { DNS_TAKE_OVER_ENV, planCheckApply } from "./terraform-apply.js";
 import { withTerraformCloudflareToken } from "./terraform-token.js";
 import { projectWorkspaceEnv, workspaceName } from "./terraform-workspace.js";
 
@@ -201,28 +206,37 @@ async function applyTerraform(params: {
   // Every project plans and applies in its own workspace, with its own
   // plan file: projects share the stack directory, never the state.
   const wsEnv = await projectWorkspaceEnv(stackDir, tfvarsFile, env);
-  const planFile = `${workspaceName(tfvarsFile)}.tfplan`;
 
-  // Plan
+  // Plan into a private directory, check which existing DNS records the
+  // plan would replace, stop for the operator, apply, delete the plan.
+  // See terraform-apply.ts.
   console.log(chalk.dim(`\n  Running terraform plan (workspace ${wsEnv.TF_WORKSPACE})...\n`));
-  const planExitCode = await execStream(
-    "terraform",
-    ["plan", `-var-file=${tfvarsFile}`, `-out=${planFile}`],
-    { cwd: stackDir, env: wsEnv },
-  );
-  if (planExitCode !== 0) {
-    throw new Error("Terraform plan failed");
-  }
-
-  // Apply
-  console.log();
-  const applyExitCode = await execStream("terraform", ["apply", planFile], {
-    cwd: stackDir,
-    env: wsEnv,
+  const recordsApi = new CloudflareApi({
+    token: env.TF_VAR_cloudflare_api_token,
+    accountId: dnsConfig.accountId,
   });
-  if (applyExitCode !== 0) {
-    throw new Error("Terraform apply failed");
-  }
+  await planCheckApply({
+    stackDir,
+    tfvarsFile,
+    workspace: workspaceName(tfvarsFile),
+    zoneName: zone.name,
+    env: wsEnv,
+    run: (args, runEnv) => execStream("terraform", args, { cwd: stackDir, env: runEnv }),
+    capture: async (args, runEnv) => {
+      const r = await exec("terraform", args, { cwd: stackDir, env: runEnv, silent: true });
+      return { exitCode: r.exitCode, stdout: r.stdout };
+    },
+    existingRecords: async (fqdn, type) =>
+      (await recordsApi.findRecordsByName(zone.id, fqdn, type as CfDnsRecordType)).map((r) => ({
+        name: r.name,
+        type: r.type,
+        content: r.content,
+      })),
+    confirm: process.stdin.isTTY
+      ? (message, defaultYes) => confirm({ message, default: defaultYes })
+      : null,
+    takeOverEnv: process.env[DNS_TAKE_OVER_ENV],
+  });
 
   console.log(chalk.green("\n  ✓ Terraform apply complete"));
 

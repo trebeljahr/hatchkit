@@ -57,10 +57,20 @@ resource "cloudflare_record" "a" {
   ttl     = var.proxied ? 1 : var.ttl
   proxied = var.proxied
 
-  # Take over a record of the same name and type that already exists
+  # Taking over a record of the same name and type that already exists
   # outside this project's state (made by hand, or restored after a
-  # mistaken destroy) instead of failing with "record already exists".
-  allow_overwrite = true
+  # mistaken destroy) is off unless the caller asks for it. `hatchkit
+  # create` plans with false, names every existing record the plan would
+  # replace, and plans again with true only after the operator agreed
+  # (cli/src/deploy/terraform-apply.ts). With false, such a record fails
+  # the apply with "record already exists" instead of being replaced.
+  allow_overwrite = var.allow_overwrite
+
+  # The flag matters when a record is created. Ignoring later changes
+  # keeps a run with the other value from touching records in state.
+  lifecycle {
+    ignore_changes = [allow_overwrite]
+  }
 }
 
 # AAAA records — only created when an IPv6 address is provided.
@@ -77,5 +87,9 @@ resource "cloudflare_record" "aaaa" {
   ttl     = var.proxied ? 1 : var.ttl
   proxied = var.proxied
 
-  allow_overwrite = true
+  allow_overwrite = var.allow_overwrite
+
+  lifecycle {
+    ignore_changes = [allow_overwrite]
+  }
 }

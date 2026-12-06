@@ -283,3 +283,9 @@ variable "s3_models_bucket_name" {
   type        = string
   default     = "photo3d-models"
 }
+
+variable "dns_allow_overwrite" {
+  description = "Let this apply replace existing Cloudflare records of the project's names that are not in its state. hatchkit sets it per run, after the operator agreed to the records it listed."
+  type        = bool
+  default     = false
+}

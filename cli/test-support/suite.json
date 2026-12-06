@@ -15,6 +15,7 @@
   "test-keys-check.ts",
   "test-ssh-destination.ts",
   "test-service-url.ts",
+  "test-terraform-apply.ts",
   "test-secrets-rotate.ts",
   "test-secrets-rotate-providers.ts",
   "test-secrets-global.ts",

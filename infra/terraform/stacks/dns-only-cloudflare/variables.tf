@@ -38,3 +38,9 @@ variable "dns_ttl" {
   type        = number
   default     = 3600
 }
+
+variable "dns_allow_overwrite" {
+  description = "Let this apply replace existing Cloudflare records of the project's names that are not in its state. hatchkit sets it per run, after the operator agreed to the records it listed."
+  type        = bool
+  default     = false
+}

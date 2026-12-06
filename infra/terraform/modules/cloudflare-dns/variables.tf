@@ -30,3 +30,9 @@ variable "proxied" {
   type        = bool
   default     = true
 }
+
+variable "allow_overwrite" {
+  description = "If true, creating a record replaces an existing record of the same name and type that is not in this state. Off by default: Terraform cannot tell whose record that is."
+  type        = bool
+  default     = false
+}
