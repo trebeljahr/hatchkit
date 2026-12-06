@@ -39,14 +39,13 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    env:
-      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+    # No secret is set on the job: `pnpm install` and the client build run the
+    # dependencies' code, and a job-level `env:` would hand all of it the
+    # Azure credentials. Only the packaging step below holds them.
     steps:
       - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: __HATCHKIT_PNPM_VERSION__
 
@@ -76,6 +75,9 @@ jobs:
           -c.win.azureSignOptions.codeSigningAccountName="${{ secrets.AZURE_TS_ACCOUNT }}"
           -c.win.azureSignOptions.certificateProfileName="${{ secrets.AZURE_TS_PROFILE }}"
         env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # electron-builder reports a signing failure as a warning in some

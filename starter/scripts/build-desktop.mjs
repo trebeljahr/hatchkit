@@ -11,11 +11,18 @@
  *   node scripts/build-desktop.mjs --package --win --x64
  *   node scripts/build-desktop.mjs --package --linux AppImage deb
  *   node scripts/build-desktop.mjs --open --package --dir # + launch it (for people, never agents)
+ *   node scripts/build-desktop.mjs --prebuilt --package --mac  # package what an earlier run built
  *
  * Everything after `--package` is handed to electron-builder unchanged, so
  * `--dir`, `--mac`, `--win`, `--linux`, `--arm64` and `--x64` are its own
  * flags and stay documented by `electron-builder --help`. The flags before
  * `--package` belong to this script.
+ *
+ * `--prebuilt` skips the export and the bundle and packages what an earlier
+ * run of this script left in out-desktop and electron/dist. The release
+ * workflow builds in one step and packages in the next, so the signing secrets
+ * are in scope only while electron-builder runs. Every other child of this
+ * script runs without them in any case (`withoutSigningEnv`).
  *
  * Why each check exists:
  *
@@ -62,7 +69,7 @@ import { fileURLToPath } from "node:url";
 import { extractFile, listPackage } from "@electron/asar";
 import { build as esbuild } from "esbuild";
 
-import { builderEnvFor, resolveSigning } from "./lib/desktop-release.mjs";
+import { builderEnvFor, resolveSigning, withoutSigningEnv } from "./lib/desktop-release.mjs";
 import { ensureElectron } from "./ensure-electron.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -84,6 +91,8 @@ const electronOnly = ownArgs.includes("--electron-only");
 // Launch the unpacked app this run built. For a person trying a build by
 // hand: it shows and focuses a real window, so tests and agents never pass it.
 const openAfter = ownArgs.includes("--open");
+// Package the export and the bundle an earlier run built, without rebuilding.
+const prebuilt = ownArgs.includes("--prebuilt");
 
 const rootPackage = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
 const rootVersion = rootPackage.version;
@@ -108,12 +117,17 @@ function stderrTail(stderr, limit = 20) {
     .join("\n");
 }
 
-function run(command, cmdArgs, env = {}) {
+/**
+ * `base` is the environment the child starts from. Everything but
+ * electron-builder gets one with no signing credential in it: the export and
+ * the icon tools run thousands of dependency files and sign nothing.
+ */
+function run(command, cmdArgs, env = {}, base = withoutSigningEnv(process.env)) {
   const result = spawnSync(command, cmdArgs, {
     cwd: repoRoot,
     stdio: ["inherit", "inherit", "pipe"],
     encoding: "utf8",
-    env: { ...process.env, ...env },
+    env: { ...base, ...env },
     shell: process.platform === "win32",
   });
   const stderr = `${result.stderr ?? ""}${result.error ? result.error.message : ""}`;
@@ -180,6 +194,10 @@ function builderOverlay(channel, signing) {
   return overlay;
 }
 
+if (prebuilt && (!shouldPackage || electronOnly)) {
+  fail("--prebuilt packages an earlier build, so it needs --package and no --electron-only.");
+}
+
 if (openAfter && !builderArgs.includes("--dir")) {
   fail("--open launches the unpacked app, so it needs --package --dir.");
 }
@@ -201,7 +219,36 @@ if (shouldPackage) {
 
 // ── 1. Export ────────────────────────────────────────────────────────
 
-if (!electronOnly) {
+if (prebuilt) {
+  step("Using the export and the bundle an earlier run built");
+  const needed = [
+    join(outPath, "index.html"),
+    join(outPath, ".build-target.json"),
+    join(electronDist, "main.js"),
+    join(electronDist, "preload.js"),
+  ];
+  const missing = needed.filter((file) => !existsSync(file));
+  if (missing.length) {
+    fail(
+      "--prebuilt found no earlier build:\n" +
+        missing.map((file) => `    ${relative(repoRoot, file)}`).join("\n") +
+        "\n  Run `node scripts/build-desktop.mjs` first.",
+    );
+  }
+  // The export is bound to one API. Packaging one built against another
+  // origin than this run names would ship an app that talks to the wrong server.
+  const builtFor = JSON.parse(readFileSync(join(outPath, ".build-target.json"), "utf8")).apiUrl;
+  const wanted = process.env.NEXT_PUBLIC_API_URL?.trim();
+  if (wanted && wanted !== builtFor) {
+    fail(
+      `The export in ${relative(repoRoot, outPath)} was built against ${builtFor},\n` +
+        `  but NEXT_PUBLIC_API_URL is ${wanted}. Build again without --prebuilt.`,
+    );
+  }
+  console.log(`    export built against ${builtFor}`);
+}
+
+if (!electronOnly && !prebuilt) {
   const apiUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
   if (!apiUrl) {
     fail(
@@ -311,49 +358,51 @@ if (!electronOnly) {
 
 // ── 2. Main and preload ──────────────────────────────────────────────
 
-step("Bundling electron/src → electron/dist");
-rmSync(electronDist, { recursive: true, force: true });
-const electronPackage = readFileSync(require.resolve("electron/package.json"), "utf8");
-const electronVersion = JSON.parse(electronPackage).version;
-const common = {
-  bundle: true,
-  platform: "node",
-  format: "cjs",
-  // Electron 42 ships Node 24.
-  target: "node24",
-  external: ["electron"],
-  sourcemap: false,
-  logLevel: "warning",
-  absWorkingDir: repoRoot,
-};
-await esbuild({
-  ...common,
-  entryPoints: ["electron/src/main.ts"],
-  outfile: "electron/dist/main.js",
-});
-// The preload runs sandboxed, where `require` knows only Electron's renderer
-// modules — so everything else has to be inlined, and it is.
-await esbuild({
-  ...common,
-  entryPoints: ["electron/src/preload.ts"],
-  outfile: "electron/dist/preload.js",
-});
+if (!prebuilt) {
+  step("Bundling electron/src → electron/dist");
+  rmSync(electronDist, { recursive: true, force: true });
+  const electronPackage = readFileSync(require.resolve("electron/package.json"), "utf8");
+  const electronVersion = JSON.parse(electronPackage).version;
+  const common = {
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    // Electron 42 ships Node 24.
+    target: "node24",
+    external: ["electron"],
+    sourcemap: false,
+    logLevel: "warning",
+    absWorkingDir: repoRoot,
+  };
+  await esbuild({
+    ...common,
+    entryPoints: ["electron/src/main.ts"],
+    outfile: "electron/dist/main.js",
+  });
+  // The preload runs sandboxed, where `require` knows only Electron's renderer
+  // modules — so everything else has to be inlined, and it is.
+  await esbuild({
+    ...common,
+    entryPoints: ["electron/src/preload.ts"],
+    outfile: "electron/dist/preload.js",
+  });
 
-// The tray icons sit beside the bundle, where electron/src/tray.ts looks for
-// them in both a packaged and an unpackaged run. `files` in the builder config
-// packs electron/dist/**, so copying them here is what ships them.
-if (!existsSync(join(trayIcons, "trayTemplate.png"))) {
-  step("Generating tray icons (build/icon.png → electron/assets/tray)");
-  run("node", ["scripts/icons-desktop.mjs"]);
+  // The tray icons sit beside the bundle, where electron/src/tray.ts looks for
+  // them in both a packaged and an unpackaged run. `files` in the builder config
+  // packs electron/dist/**, so copying them here is what ships them.
+  if (!existsSync(join(trayIcons, "trayTemplate.png"))) {
+    step("Generating tray icons (build/icon.png → electron/assets/tray)");
+    run("node", ["scripts/icons-desktop.mjs"]);
+  }
+  if (!existsSync(join(trayIcons, "trayTemplate.png"))) {
+    fail("No tray icons in electron/assets/tray after running scripts/icons-desktop.mjs.");
+  }
+  cpSync(trayIcons, join(electronDist, "tray"), { recursive: true });
+  console.log(
+    `    electron/dist/main.js, electron/dist/preload.js, electron/dist/tray/` +
+      ` (Electron ${electronVersion})`,
+  );
 }
-if (!existsSync(join(trayIcons, "trayTemplate.png"))) {
-  fail("No tray icons in electron/assets/tray after running scripts/icons-desktop.mjs.");
-}
-cpSync(trayIcons, join(electronDist, "tray"), { recursive: true });
-console.log(
-  `    electron/dist/main.js, electron/dist/preload.js, electron/dist/tray/` +
-    ` (Electron ${electronVersion})`,
-);
 
 // ── 3. Package ───────────────────────────────────────────────────────
 
@@ -395,6 +444,8 @@ if (shouldPackage) {
     // names. Set here rather than guessed there, because the config cannot see
     // the flags and cannot tell a stripped credential from an absent one.
     builderOverlay(packagingChannel(), signing),
+    // The one child that signs, so the one child that sees the credentials.
+    process.env,
   );
 
   step("Verifying the asar");

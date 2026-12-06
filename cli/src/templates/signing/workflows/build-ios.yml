@@ -47,13 +47,12 @@ jobs:
     permissions:
       contents: read
       deployments: write
-    env:
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      APPLE_PROVISIONING_PROFILE_NAME: ${{ secrets.APPLE_PROVISIONING_PROFILE_NAME }}
+    # No secret is set on the job: `pnpm install` and the web build run the
+    # dependencies' code. Each secret is on the one step that reads it.
     steps:
       - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: __HATCHKIT_PNPM_VERSION__
 
@@ -65,7 +64,7 @@ jobs:
 
       # Switches Xcode with sudo xcode-select: GitHub's runners only. A
       # self-hosted Mac builds with the Xcode it has selected.
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         if: runner.environment == 'github-hosted'
         with:
           xcode-version: latest-stable
@@ -104,6 +103,9 @@ jobs:
           echo -n "$PROFILE_B64" | base64 --decode > "$PROFILE_DIR/dist.mobileprovision"
 
       - name: Render ExportOptions.plist
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PROVISIONING_PROFILE_NAME: ${{ secrets.APPLE_PROVISIONING_PROFILE_NAME }}
         run: |
           sed \
             -e "s/__APPLE_TEAM_ID__/${APPLE_TEAM_ID}/g" \
@@ -120,6 +122,9 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" App/Info.plist
 
       - name: Archive
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PROVISIONING_PROFILE_NAME: ${{ secrets.APPLE_PROVISIONING_PROFILE_NAME }}
         run: |
           set -euo pipefail
           xcodebuild \
@@ -157,7 +162,7 @@ jobs:
           fi
 
       - name: Upload to TestFlight
-        uses: apple-actions/upload-testflight-build@v5
+        uses: apple-actions/upload-testflight-build@665328adbecbc3ad929d3da710696d928b8a7ba9 # v5.9.0
         with:
           app-path: ${{ runner.temp }}/ipa/App.ipa
           issuer-id: ${{ secrets.APPSTORE_API_ISSUER_ID }}

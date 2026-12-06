@@ -127,35 +127,16 @@ jobs:
     # RUNNER_TEMP, so the leg leaves that Mac as it found it.
     runs-on: ${{ matrix.channel == 'mac' && vars.APPLE_RUNNER || matrix.os }}
 
-    # Job-level, so a step's `if:` can read them (a step's own `env:` is not in
-    # scope for its `if:`). Each channel sees only its own certificate:
-    # electron-builder reads CSC_LINK on macOS and falls back to it on Windows.
-    # The names on the right are the repository secrets; every one of them may
-    # be unset, which builds -unsigned (docs/desktop.md → "Desktop release").
-    env:
-      CSC_LINK: ${{ matrix.channel == 'mac' && secrets.MAC_CSC_LINK || '' }}
-      CSC_KEY_PASSWORD: ${{ matrix.channel == 'mac' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
-      # The App Store Connect API key the iOS release uses notarizes too. It is
-      # decoded to a file below; APPLE_API_KEY is that file's path.
-      APPLE_API_KEY_BASE64: ${{ matrix.channel == 'mac' && secrets.APPLE_API_KEY_BASE64 || '' }}
-      APPLE_API_KEY_ID: ${{ matrix.channel == 'mac' && secrets.APPLE_API_KEY_ID || '' }}
-      APPLE_API_ISSUER: ${{ matrix.channel == 'mac' && secrets.APPLE_API_ISSUER_ID || '' }}
-      WIN_CSC_LINK: ${{ matrix.channel == 'win' && secrets.WIN_CSC_LINK || '' }}
-      WIN_CSC_KEY_PASSWORD: ${{ matrix.channel == 'win' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
-      AZURE_TENANT_ID: ${{ matrix.channel == 'win' && secrets.AZURE_TENANT_ID || '' }}
-      AZURE_CLIENT_ID: ${{ matrix.channel == 'win' && secrets.AZURE_CLIENT_ID || '' }}
-      AZURE_CLIENT_SECRET: ${{ matrix.channel == 'win' && secrets.AZURE_CLIENT_SECRET || '' }}
-      AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT || '' }}
-      AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_ACCOUNT || '' }}
-      AZURE_TRUSTED_SIGNING_PROFILE: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_PROFILE || '' }}
-      AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME || '' }}
-
+    # No signing secret is set on the job. `pnpm install` and the export run
+    # thousands of dependency files, and a job-level `env:` hands every one of
+    # them the certificates. The secrets are in scope in two steps only:
+    # "Decode the Apple API key" and "Package and sign".
     steps:
       - uses: actions/checkout@v7
 
       # No `version:` input: pnpm/action-setup reads `packageManager` from
       # package.json, and refuses a run that names the version twice.
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - uses: actions/setup-node@v7
         with:
@@ -173,20 +154,31 @@ jobs:
             exit 1
           fi
 
-      - name: Decode the Apple API key
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          if [ -n "$APPLE_API_KEY_BASE64" ]; then
-            printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
-            echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
-          fi
-
       # Decides signed or unsigned before anything slow runs, with the same
       # function build-desktop.mjs calls. A partial set fails here.
+      #
+      # Presence only: each variable is "set" or empty, never the secret. Each
+      # channel counts only its own certificate. The names on the right are
+      # the repository secrets; every one of them may be unset, which builds
+      # -unsigned (docs/desktop.md → "Desktop release").
       - name: Check the signing secrets
         id: signing
         shell: bash
+        env:
+          CSC_LINK: ${{ matrix.channel == 'mac' && secrets.MAC_CSC_LINK != '' && 'set' || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.channel == 'mac' && secrets.MAC_CSC_KEY_PASSWORD != '' && 'set' || '' }}
+          APPLE_API_KEY: ${{ matrix.channel == 'mac' && secrets.APPLE_API_KEY_BASE64 != '' && 'set' || '' }}
+          APPLE_API_KEY_ID: ${{ matrix.channel == 'mac' && secrets.APPLE_API_KEY_ID != '' && 'set' || '' }}
+          APPLE_API_ISSUER: ${{ matrix.channel == 'mac' && secrets.APPLE_API_ISSUER_ID != '' && 'set' || '' }}
+          WIN_CSC_LINK: ${{ matrix.channel == 'win' && secrets.WIN_CSC_LINK != '' && 'set' || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ matrix.channel == 'win' && secrets.WIN_CSC_KEY_PASSWORD != '' && 'set' || '' }}
+          AZURE_TENANT_ID: ${{ matrix.channel == 'win' && secrets.AZURE_TENANT_ID != '' && 'set' || '' }}
+          AZURE_CLIENT_ID: ${{ matrix.channel == 'win' && secrets.AZURE_CLIENT_ID != '' && 'set' || '' }}
+          AZURE_CLIENT_SECRET: ${{ matrix.channel == 'win' && secrets.AZURE_CLIENT_SECRET != '' && 'set' || '' }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' && 'set' || '' }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_ACCOUNT != '' && 'set' || '' }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_PROFILE != '' && 'set' || '' }}
+          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME != '' && 'set' || '' }}
         run: node scripts/desktop-signing-mode.mjs ${{ matrix.signing-channel }}
 
       - name: Install deps
@@ -199,14 +191,58 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y rpm
 
-      # One script, the same one `pnpm electron:build` runs: export into
-      # out-desktop (the API URL is asserted in a chunk), bundle electron/src,
-      # icons, electron-builder with --publish never, then the asar listing and
-      # the version inside every package against package.json — and, on a tag,
-      # the tag against package.json.
-      - name: Build and package
+      # The export into out-desktop (the API URL is asserted in a chunk) and
+      # the electron/src bundle. No secret is in scope: this is the step that
+      # runs the dependencies' build code.
+      - name: Build the export and the bundle
         shell: bash
-        run: node scripts/build-desktop.mjs --package ${{ matrix.builder }}
+        run: node scripts/build-desktop.mjs
+
+      # The App Store Connect API key the iOS release uses notarizes too.
+      # After the build, so nothing that ran above could read the file.
+      # APPLE_API_KEY is that file's path.
+      - name: Decode the Apple API key
+        if: matrix.channel == 'mac' && steps.signing.outputs.mode == 'signed'
+        shell: bash
+        env:
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+        run: |
+          printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+
+      # The same script `pnpm electron:build` runs, on what the step above
+      # built (--prebuilt): icons, electron-builder with --publish never, then
+      # the asar listing and the version inside every package against
+      # package.json — and, on a tag, the tag against package.json.
+      #
+      # The only step that holds the signing secrets, and inside it only
+      # electron-builder gets them (scripts/lib/desktop-release.mjs →
+      # withoutSigningEnv). electron-builder reads CSC_LINK on macOS and falls
+      # back to it on Windows, so each channel gets only its own certificate.
+      - name: Package and sign
+        shell: bash
+        env:
+          CSC_LINK: ${{ matrix.channel == 'mac' && secrets.MAC_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.channel == 'mac' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
+          APPLE_API_KEY_ID: ${{ matrix.channel == 'mac' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ matrix.channel == 'mac' && secrets.APPLE_API_ISSUER_ID || '' }}
+          WIN_CSC_LINK: ${{ matrix.channel == 'win' && secrets.WIN_CSC_LINK || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ matrix.channel == 'win' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+          AZURE_TENANT_ID: ${{ matrix.channel == 'win' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ matrix.channel == 'win' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ matrix.channel == 'win' && secrets.AZURE_CLIENT_SECRET || '' }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT || '' }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_ACCOUNT || '' }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_PROFILE || '' }}
+          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ matrix.channel == 'win' && secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME || '' }}
+        run: node scripts/build-desktop.mjs --prebuilt --package ${{ matrix.builder }}
+
+      # The key file must not outlive the step that used it — on a
+      # self-hosted Mac it would outlive the job.
+      - name: Remove the Apple API key
+        if: always() && matrix.channel == 'mac'
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
 
       # An unsigned leg must say so in every file a person could download, and a
       # signed leg must not. The names come from DESKTOP_TARGET, which
@@ -311,7 +347,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - uses: actions/setup-node@v7
         with:

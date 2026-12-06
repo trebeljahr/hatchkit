@@ -734,7 +734,7 @@ expect("adopt workflow template carries the verify gate and one build arg", () =
   assert.equal(wf.split("COMMIT_SHA=${{ github.sha }}").length - 1, 1);
   assert.ok(!wf.includes("packages/server/Dockerfile"), "references a path adopt never writes");
   assert.ok(!wf.includes("packages/client/Dockerfile"), "references a path adopt never writes");
-  assert.equal(wf.split("uses: docker/build-push-action@v7").length - 1, 1);
+  assert.equal(wf.split("uses: docker/build-push-action@").length - 1, 1);
   assert.ok(wf.includes("    needs: [build]\n"), "deploy job should depend on the one build job");
   // The tags CI pushes have to be the ones the compose default and the
   // pin step name — an un-suffixed `ghcr.io/<repo>`.

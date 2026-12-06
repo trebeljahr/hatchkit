@@ -557,6 +557,9 @@ export function scaffoldBuildPipeline(
       drainSeconds: SHUTDOWN_DRAIN_SECONDS,
       drainPreload: readTemplateRaw("build-pipeline/drain.cjs").trimEnd(),
       drainEntrypoint: readTemplateRaw("build-pipeline/drain-entrypoint.sh").trimEnd(),
+      // The step that holds the dotenvx key writes the build's
+      // environment with this script; the build runs without the key.
+      publicBuildEnv: readTemplateRaw("build-pipeline/public-build-env.cjs").trimEnd(),
     });
     write("Dockerfile", out, state.hasDockerfile);
 

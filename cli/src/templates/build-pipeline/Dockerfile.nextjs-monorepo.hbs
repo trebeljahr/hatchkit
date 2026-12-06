@@ -16,12 +16,13 @@
 #
 # dotenvx decrypts the committed encrypted .env.production at TWO points:
 #
-#   1. Build stage — uses the dotenvx_private_key BuildKit secret
-#      (passed by the workflow from the GH Actions secret
-#      DOTENV_PRIVATE_KEY_PRODUCTION) to decrypt in-memory before
-#      running the build. Required so NEXT_PUBLIC_* values get inlined
-#      into the static client bundle. The secret is mounted as tmpfs
-#      and never lands in `docker history` or any image layer.
+#   1. Build stage — one step has the dotenvx_private_key BuildKit
+#      secret (passed by the workflow from the GH Actions secret
+#      DOTENV_PRIVATE_KEY_PRODUCTION) and writes the values that are no
+#      secret to a file: plaintext config and NEXT_PUBLIC_* / VITE_*.
+#      The build runs in the next step with that file and WITHOUT the
+#      key, so no build-time dependency can read a production secret.
+#      The key never lands in `docker history` or any image layer.
 #
 #   2. Runtime CMD — `dotenvx run` reads the same .env.production and
 #      decrypts again, this time using DOTENV_PRIVATE_KEY_PRODUCTION
@@ -51,6 +52,25 @@ RUN pnpm install --frozen-lockfile
 
 COPY . .
 
+# The build never runs with the production key. One step, the only one
+# that has the key mounted, writes the values the build may see to a
+# file: everything .env.production holds in plaintext, and the encrypted
+# values a framework inlines into client code (NEXT_PUBLIC_*, VITE_*,
+# PUBLIC_*, …). The build step sources that file and has no key, so the
+# build-time dependencies cannot read a production secret. A framework
+# that reads .env.production itself (Next.js does) finds the ciphertext
+# of a withheld value there, never the value.
+#
+# BUILD_ENV_KEYS names further encrypted values the build needs — for
+# example DATABASE_URL when pages are rendered at build time. Set it on
+# the line below. Those values are written to a layer of this build
+# stage; the stage is never pushed, so do not export its cache to a
+# registry other people can read.
+ARG BUILD_ENV_KEYS=""
+COPY <<'EOF' /usr/local/lib/hatchkit-public-build-env.cjs
+{{{publicBuildEnv}}}
+EOF
+
 # Two separate RUN steps on purpose: BuildKit echoes the entire RUN
 # body into any failure log, so splitting the secret-presence check
 # off means the "secret not supplied" message only surfaces when
@@ -62,14 +82,16 @@ RUN --mount=type=secret,id=dotenvx_private_key,env=DOTENV_PRIVATE_KEY_PRODUCTION
       exit 1; \
     }
 
-# dotenvx decrypts .env.production in memory and re-exports each
-# KEY=VALUE for `pnpm build`. next build sees the plain values and
-# bakes NEXT_PUBLIC_* into the static client bundle. The --filter
-# targets the package by its `name` field, not its directory.
+# The key step: decrypt, keep the values that are no secret.
+RUN --mount=type=secret,id=dotenvx_private_key,env=DOTENV_PRIVATE_KEY_PRODUCTION \
+    node /usr/local/lib/hatchkit-public-build-env.cjs .env.production /tmp/hatchkit-build.env -- pnpm dlx @dotenvx/dotenvx
+
+# The build step: no key. next build sees those values and bakes
+# NEXT_PUBLIC_* into the static client bundle. The --filter targets the
+# package by its `name` field, not its directory.
 ARG COMMIT_SHA
 ENV COMMIT_SHA=$COMMIT_SHA
-RUN --mount=type=secret,id=dotenvx_private_key,env=DOTENV_PRIVATE_KEY_PRODUCTION \
-    pnpm dlx @dotenvx/dotenvx run -- pnpm --filter {{packageName}} build
+RUN . /tmp/hatchkit-build.env && pnpm --filter {{packageName}} build
 
 # Stamp the commit next to the export. Next serves `public/` verbatim,
 # so this lands at /version.json — which is what lets the deploy job ask
@@ -117,7 +139,9 @@ COPY --from=build /app/.env.production ./
 COPY --from=build /app/{{monorepoPackage}}/package.json ./{{monorepoPackage}}/package.json
 COPY --from=build /app/{{monorepoPackage}}/next.config.* ./{{monorepoPackage}}/
 COPY --from=build /app/{{monorepoPackage}}/node_modules ./{{monorepoPackage}}/node_modules
-COPY --from=build /app/{{monorepoPackage}}/.next ./{{monorepoPackage}}/.next
+# Owned by the runtime user: `next start` writes its image and fetch
+# caches under .next/cache.
+COPY --from=build --chown=node:node /app/{{monorepoPackage}}/.next ./{{monorepoPackage}}/.next
 # public/ — always present because the build stage writes version.json
 # into it, which is also what the deploy job polls.
 COPY --from=build /app/{{monorepoPackage}}/public ./{{monorepoPackage}}/public
@@ -145,6 +169,10 @@ COPY --chmod=755 <<'EOF' /usr/local/bin/drain-entrypoint
 {{{drainEntrypoint}}}
 EOF
 ENV SHUTDOWN_DRAIN_SECONDS={{drainSeconds}}
+# Not root: a bug in the app or in a dependency then cannot rewrite the
+# image's own code. An app that writes files needs a directory owned by
+# `node` (or a volume) for them.
+USER node
 ENTRYPOINT ["/usr/local/bin/drain-entrypoint"]
 
 EXPOSE {{port}}

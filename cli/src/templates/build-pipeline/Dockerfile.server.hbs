@@ -5,14 +5,14 @@
 # Coolify via docker-compose.yml. dotenvx decrypts the committed
 # encrypted .env.production at TWO points:
 #
-#   1. Build stage — uses the dotenvx_private_key BuildKit secret
-#      (passed by the workflow from the GH Actions secret
-#      DOTENV_PRIVATE_KEY_PRODUCTION) to decrypt in-memory before
-#      running `pnpm build`. Required for fullstack builds that bake
-#      NEXT_PUBLIC_* / VITE_* values into a static client bundle —
-#      those values are inlined at build time and unreachable from
-#      the runtime CMD. The secret is mounted as tmpfs and never
-#      lands in `docker history` or any image layer.
+#   1. Build stage — one step has the dotenvx_private_key BuildKit
+#      secret (passed by the workflow from the GH Actions secret
+#      DOTENV_PRIVATE_KEY_PRODUCTION) and writes the values that are no
+#      secret to a file: plaintext config and NEXT_PUBLIC_* / VITE_*,
+#      which a fullstack build inlines into a static client bundle.
+#      The build runs in the next step with that file and WITHOUT the
+#      key, so no build-time dependency can read a production secret.
+#      The key never lands in `docker history` or any image layer.
 #
 #   2. Runtime CMD — `dotenvx run` reads the same .env.production and
 #      decrypts again, this time using DOTENV_PRIVATE_KEY_PRODUCTION
@@ -47,6 +47,24 @@ FROM deps AS build
 COPY tsconfig.base.json ./
 COPY packages/shared packages/shared
 COPY packages/server packages/server
+# The build never runs with the production key. One step, the only one
+# that has the key mounted, writes the values the build may see to a
+# file: everything .env.production holds in plaintext, and the encrypted
+# values a framework inlines into client code (NEXT_PUBLIC_*, VITE_*,
+# PUBLIC_*, …). The build step sources that file and has no key, so the
+# build-time dependencies cannot read a production secret. A framework
+# that reads .env.production itself (Next.js does) finds the ciphertext
+# of a withheld value there, never the value.
+#
+# BUILD_ENV_KEYS names further encrypted values the build needs — for
+# example DATABASE_URL when pages are rendered at build time. Set it on
+# the line below. Those values are written to a layer of this build
+# stage; the stage is never pushed, so do not export its cache to a
+# registry other people can read.
+ARG BUILD_ENV_KEYS=""
+COPY <<'EOF' /usr/local/lib/hatchkit-public-build-env.cjs
+{{{publicBuildEnv}}}
+EOF
 # Two separate RUN steps on purpose: BuildKit dumps the entire RUN
 # command into the build error when ANY step in a chained `&&` fails,
 # echo strings included. Splitting the secret-presence check off means
@@ -59,8 +77,12 @@ RUN --mount=type=secret,id=dotenvx_private_key,env=DOTENV_PRIVATE_KEY_PRODUCTION
       exit 1; \
     }
 RUN pnpm --filter @{{name}}/shared run build
+# The key step: decrypt with the locked dotenvx, keep the values that
+# are no secret.
 RUN --mount=type=secret,id=dotenvx_private_key,env=DOTENV_PRIVATE_KEY_PRODUCTION \
-    pnpm --filter @{{name}}/server exec dotenvx run -f .env.production -- pnpm run build
+    node /usr/local/lib/hatchkit-public-build-env.cjs /app/packages/server/.env.production /tmp/hatchkit-build.env -- pnpm --filter @{{name}}/server exec dotenvx
+# The build step: no key.
+RUN . /tmp/hatchkit-build.env && pnpm --filter @{{name}}/server run build
 # pnpm deploy bundles prod deps without symlinks into a self-contained
 # directory at /prod — copies the package's files (including dist) +
 # inlined node_modules for every prod dep including workspace deps.
@@ -114,6 +136,10 @@ COPY --chmod=755 <<'EOF' /usr/local/bin/drain-entrypoint
 {{{drainEntrypoint}}}
 EOF
 ENV SHUTDOWN_DRAIN_SECONDS={{drainSeconds}}
+# Not root: a bug in the app or in a dependency then cannot rewrite the
+# image's own code. An app that writes files needs a directory owned by
+# `node` (or a volume) for them.
+USER node
 ENTRYPOINT ["/usr/local/bin/drain-entrypoint"]
 EXPOSE {{port}}
 # `dotenvx run` reads .env.production (encrypted, committed) and

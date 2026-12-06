@@ -2303,8 +2303,10 @@ console.log("\n── build pipeline: engines.node detection + created/overwritt
     startup[2]?.startsWith("exec ./node_modules/.bin/dotenvx run -f .env.production -- node ") === true]);
   checks.push(["server build/runtime do not fetch an unlocked dotenvx tool",
     !/\b(?:npx|pnpm dlx)\b/.test(serverImage.split("\n").filter((line) => !/^\s*(?:#|\/\/)/.test(line)).join("\n")) && serverImage.includes("test -x /prod/node_modules/.bin/dotenvx")]);
-  checks.push(["server build decrypts inside the server package with its locked tool",
-    serverImage.includes("pnpm --filter @test-app/server exec dotenvx run -f .env.production -- pnpm run build")]);
+  checks.push(["server build environment is written by the server package's locked dotenvx",
+    serverImage.includes("/app/packages/server/.env.production /tmp/hatchkit-build.env -- pnpm --filter @test-app/server exec dotenvx\n")]);
+  checks.push(["server build runs from that environment, without the key",
+    serverImage.includes("\nRUN . /tmp/hatchkit-build.env && pnpm --filter @test-app/server run build\n")]);
 
   let ok = true;
   for (const [n, c] of checks) {

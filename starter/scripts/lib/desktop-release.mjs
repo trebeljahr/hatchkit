@@ -123,6 +123,29 @@ export const SIGNING_CREDENTIAL_VARS = Object.freeze([
   "APPLE_KEYCHAIN_PROFILE",
 ]);
 
+/**
+ * A copy of `env` with every signing credential removed: each variable a
+ * signing set names, everything electron-builder signs with on its own, and
+ * the base64 form of the Apple key the release workflow decodes.
+ *
+ * `scripts/build-desktop.mjs` runs every child but electron-builder in this
+ * environment. The export, the icon tools and their dependencies never need a
+ * certificate, so they never get one, whatever the shell or the CI step holds.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @returns {Record<string, string | undefined>}
+ */
+export function withoutSigningEnv(env) {
+  const next = { ...env };
+  const names = [
+    ...SIGNING_CREDENTIAL_VARS,
+    ...Object.values(SIGNING_SETS).flat(2),
+    "APPLE_API_KEY_BASE64",
+  ];
+  for (const name of names) delete next[name];
+  return next;
+}
+
 /** A GitHub secret that is not set expands to "", which is also unset. */
 function isSet(env, name) {
   return typeof env[name] === "string" && env[name].trim() !== "";

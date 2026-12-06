@@ -185,5 +185,6 @@
   "test-http-timeouts.ts",
   "test-sync-dns-server.ts",
   "test-fleet-map.ts",
-  "test-default-coolify-server.ts"
+  "test-default-coolify-server.ts",
+  "test-pipeline-secret-scope.ts"
 ]

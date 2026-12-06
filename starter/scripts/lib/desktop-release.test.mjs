@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import {
   artifactPatterns,
   builderEnvFor,
+  withoutSigningEnv,
   channelForPlatform,
   DESKTOP_TARGET_ENV,
   desktopTarget,
@@ -106,6 +107,21 @@ describe("desktopTarget", () => {
     }
     assert.deepEqual(parseTarget("local"), { channel: null, unsigned: false });
     assert.deepEqual(parseTarget(undefined), { channel: null, unsigned: false });
+  });
+});
+
+describe("withoutSigningEnv", () => {
+  it("removes every credential a signing set or electron-builder reads, and nothing else", () => {
+    const names = [
+      ...SIGNING_CREDENTIAL_VARS,
+      ...Object.values(SIGNING_SETS).flat(2),
+      "APPLE_API_KEY_BASE64",
+    ];
+    const before = { ...all(names), PATH: "/bin", NEXT_PUBLIC_API_URL: "https://api.example.com" };
+    const after = withoutSigningEnv(before);
+    assert.deepEqual(after, { PATH: "/bin", NEXT_PUBLIC_API_URL: "https://api.example.com" });
+    // The caller's object is the shell's environment: never edited in place.
+    assert.equal(before.CSC_LINK, "x");
   });
 });
 
