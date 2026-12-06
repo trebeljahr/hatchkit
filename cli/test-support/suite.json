@@ -83,6 +83,7 @@
   "test-env-push.ts",
   "test-dotenv-read.ts",
   "test-app-ownership.ts",
+  "test-resource-ownership.ts",
   "test-force-domain-override.ts",
   "test-adopt-manifest.ts",
   "test-listmonk.ts",

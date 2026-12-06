@@ -2016,6 +2016,7 @@ async function handleProvisionS3(): Promise<void> {
     corsAllowAll: corsAllowAll || undefined,
     skipCors: skipCors || undefined,
     skipCacheRule: args.includes("--no-cache-rule") || undefined,
+    trustBuckets: args.includes("--trust-buckets") || undefined,
   });
 
   const provisionedManifest = readManifest(projectDir);
@@ -2344,6 +2345,7 @@ async function handleDns(): Promise<void> {
         projectDir: dirFlag ? resolve(dirFlag) : process.cwd(),
         dryRun: rest.includes("--dry-run"),
         server: flagValue("--server"),
+        overwriteDns: rest.includes("--overwrite-dns"),
       });
       break;
     }
@@ -4590,6 +4592,18 @@ function printProvisionUsage(): void {
   );
   console.log("  --no-cors                  Skip the CORS reconcile step entirely");
   console.log("  --no-cache-rule            Skip the edge Cache Rule for the custom domain");
+  console.log(
+    "  --trust-buckets            Accept a bucket that already exists as this repository's,",
+  );
+  console.log(
+    "                             once. Without it (or a yes at the prompt) provision stops",
+  );
+  console.log(
+    "                             before changing or minting keys for a bucket that neither",
+  );
+  console.log(
+    "                             hatchkit's run ledger nor its config ties to this repository.",
+  );
   console.log("\nUsage: hatchkit provision s3 cache-rule [flags]");
   console.log(
     'Only ensures the zone\'s Cache Rule "hatchkit: cache <host>" for the recorded custom domain',
@@ -5406,7 +5420,7 @@ function printHelp(topic?: HelpTopic): void {
   ${chalk.bold("hatchkit dns")} — DNS reconciliation helpers
 
   ${chalk.bold("Subcommands:")}
-    publish [--dry-run] [--dir <path>] [--server <name|uuid>]
+    publish [--dry-run] [--dir <path>] [--server <name|uuid>] [--overwrite-dns]
         Read ${chalk.cyan(".hatchkit.json")} (primary ${chalk.dim("domain")} + ${chalk.dim("aliases[]")}), resolve the
         Coolify server's public IPv4/IPv6, and upsert an A (and AAAA
         when available) record per hostname into the covering
@@ -5418,6 +5432,14 @@ function printHelp(topic?: HelpTopic): void {
                      without writing.
         ${chalk.dim("--dir")}      → project root (defaults to cwd).
         ${chalk.dim("--server")}   → pick the Coolify server when several exist.
+        ${chalk.dim("--overwrite-dns")}
+                     → replace existing records hatchkit has no record
+                       of for this project. A missing record is always
+                       created. An existing one that points elsewhere is
+                       replaced only when hatchkit's run ledger or config
+                       ties the hostname to this repository; otherwise it
+                       is shown and you are asked (no terminal: left
+                       alone, exit 1). A yes is remembered.
 
         Pairs with ${chalk.cyan("hatchkit sync")}: sync teaches Coolify/Traefik about
         the hostnames; publish makes the hostnames reach the box.
@@ -6272,6 +6294,14 @@ function printHelp(topic?: HelpTopic): void {
     --dir <path>      Project dir (defaults to cwd).
     --dry-run         Print the full plan for every phase; write nothing.
     --yes, -y         Skip the confirmation prompt.
+    --forward-to <address>
+                      Accept a mail forwarding destination that
+                      .hatchkit.json names and that is not your saved
+                      default (repeatable). Without it the address is
+                      shown and confirmed at a terminal; with no terminal
+                      the email-routing step stops.
+    --overwrite-dns   Let the DNS step replace existing A/AAAA records
+                      hatchkit has no record of for this project.
 
   ${chalk.bold("What it can't do (printed as a checklist each run):")}
     - Create the Cloudflare zone. There is no API path for it with a
@@ -6435,6 +6465,11 @@ function printHelp(topic?: HelpTopic): void {
     --no-create    Leave missing apps uncreated.
     --no-env       Skip environment synchronization.
     --no-dns       Skip DNS synchronization.
+    --overwrite-dns
+                   Replace existing A/AAAA records hatchkit has no record
+                   of for this project (see ${chalk.cyan("hatchkit help dns")}). Without
+                   it they are shown and confirmed, or left alone and
+                   reported when there is no terminal.
     --no-secrets   Skip deployment-secret synchronization.
     --deploy       After PATCHing, trigger a Coolify redeploy of each
                    changed app: changed routing, or changed env. Coolify

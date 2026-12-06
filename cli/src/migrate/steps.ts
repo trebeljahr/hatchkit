@@ -25,7 +25,10 @@ import {
   getListmonkConfig,
   getPersonalEmailLocalPart,
   getSesConfig,
+  getTrustedResources,
 } from "../config.js";
+import { ownershipBinding } from "../deploy/app-ownership.js";
+import { unconfirmedForwardingDestinations } from "../email/forwarding-trust.js";
 import { resolveCarriedForwarding } from "../email/presets.js";
 import { probeEmailRouting, summarizeEmailRoutingProbe } from "../email/routing-access.js";
 import { publishDnsRecordsToCloudflare } from "../provision/cloudflare-dns-publish.js";
@@ -72,6 +75,7 @@ import {
   type WebhookCredentials,
 } from "../provision/ses-feedback.js";
 import { type ProjectManifest, patchManifest, readManifest } from "../scaffold/manifest.js";
+import { detectRepoSlug } from "../secrets/push.js";
 import { CloudflareApi, isEmailDestinationVerified } from "../utils/cloudflare-api.js";
 import { getCloudflareTokenValue, type StripeWebhookEndpoint } from "../utils/secrets.js";
 import { readSesFromEnv, rewriteFromAddress, rewriteSesFromEnv } from "./ses-env.js";
@@ -87,6 +91,12 @@ export interface StepContext {
   monorepoRoot: string;
   oldDomain: string;
   newDomain: string;
+  /** `--forward-to` values: forwarding destinations the operator named
+   *  for this run (email/forwarding-trust.ts). */
+  forwardTo?: string[];
+  /** `--overwrite-dns`: replace A/AAAA records hatchkit has no record of
+   *  for this project (provision/dns-ownership.ts). */
+  overwriteDns?: boolean;
 }
 
 export type StepStatus =
@@ -183,7 +193,11 @@ export const stepFilesRewrite: StepFn = async (ctx) => {
 
 export const stepDnsPublish: StepFn = async (ctx) => {
   const { runDnsPublish } = await import("../dns.js");
-  await runDnsPublish({ projectDir: ctx.projectDir, dryRun: false });
+  await runDnsPublish({
+    projectDir: ctx.projectDir,
+    dryRun: false,
+    overwriteDns: ctx.overwriteDns,
+  });
   return { status: "done", message: "A/AAAA records published for every manifest hostname" };
 };
 
@@ -679,6 +693,28 @@ async function forwardedLocalParts(cf: CloudflareApi, domain: string): Promise<s
   }
 }
 
+/** The manifest's forwarding destinations that nothing outside the
+ *  manifest names (email/forwarding-trust.ts): not the operator's saved
+ *  default, not a `--forward-to` value, not confirmed for this
+ *  repository before. Empty when forwarding can go ahead. */
+export async function unconfirmedManifestForwarding(
+  ctx: Pick<StepContext, "projectDir" | "forwardTo">,
+  manifest: ProjectManifest,
+): Promise<string[]> {
+  const recorded = manifest.integrations?.email;
+  const binding = ownershipBinding(await detectRepoSlug(ctx.projectDir), ctx.projectDir);
+  return unconfirmedForwardingDestinations({
+    manifestDestinations: [
+      recorded?.destinationEmail,
+      ...Object.values(recorded?.addressDestinations ?? {}),
+    ],
+    operatorDefault: getDefaultForwardingEmail(),
+    accepted: ctx.forwardTo ?? [],
+    binding,
+    trusted: getTrustedResources("forwardTo"),
+  });
+}
+
 /**
  * `hatchkit email setup`, non-interactively, for the new domain.
  *
@@ -716,7 +752,27 @@ export const stepEmailRoutingSetup: StepFn = async (ctx) => {
   }
 
   const recorded = manifest.integrations?.email;
-  const destination = recorded?.destinationEmail ?? getDefaultForwardingEmail();
+  const operatorDefault = getDefaultForwardingEmail();
+  const destination = recorded?.destinationEmail ?? operatorDefault;
+
+  // The manifest is a file in the repository: a destination it names that
+  // the operator has not named too routes no mail. The orchestrator asks
+  // at a terminal before the steps run; here it is only checked.
+  const unconfirmed = await unconfirmedManifestForwarding(ctx, manifest);
+  if (unconfirmed.length > 0) {
+    return {
+      status: "gated",
+      message: `forwarding destination${unconfirmed.length === 1 ? "" : "s"} from .hatchkit.json not confirmed: ${unconfirmed.join(", ")}`,
+      detail: [
+        operatorDefault
+          ? `your saved default is ${operatorDefault}; nothing was routed`
+          : "no default forwarding address is saved on this machine; nothing was routed",
+        `to accept, re-run with ${unconfirmed.map((e) => `--forward-to ${e}`).join(" ")}`,
+        "or fix integrations.email in .hatchkit.json",
+      ],
+    };
+  }
+
   if (!destination) {
     return {
       status: "gated",

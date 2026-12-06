@@ -1617,6 +1617,31 @@ export function trustCoolifyApp(uuid: string, binding: string): void {
   store.set("trustedCoolifyApps", { ...getTrustedCoolifyApps(), [uuid]: binding });
 }
 
+/** Operator-side records of which repository (or directory) a remote
+ *  resource belongs to, for resources `.hatchkit.json` can name but must
+ *  not be believed about. Written when hatchkit creates the resource in
+ *  that repository, or when the operator confirms it. Keys:
+ *    r2Bucket   `<accountId>/<bucket>`
+ *    dnsHost    hostname (its A/AAAA records)
+ *    forwardTo  `<binding> <address>`: a mail forwarding destination
+ *  Value: the binding from deploy/app-ownership.ts `ownershipBinding`. */
+export type TrustedResourceKind = "r2Bucket" | "dnsHost" | "forwardTo";
+
+export function getTrustedResources(kind: TrustedResourceKind): Record<string, string> {
+  const all = store.get("trustedResources") as
+    | Partial<Record<TrustedResourceKind, Record<string, string>>>
+    | undefined;
+  return all?.[kind] ?? {};
+}
+
+export function trustResource(kind: TrustedResourceKind, key: string, binding: string): void {
+  const all =
+    (store.get("trustedResources") as
+      | Partial<Record<TrustedResourceKind, Record<string, string>>>
+      | undefined) ?? {};
+  store.set("trustedResources", { ...all, [kind]: { ...(all[kind] ?? {}), [key]: binding } });
+}
+
 // ---------------------------------------------------------------------------
 // Provider: S3
 // ---------------------------------------------------------------------------

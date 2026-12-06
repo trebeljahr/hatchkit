@@ -29,6 +29,7 @@ import {
   type PublishDnsRecord,
   publishDnsRecordsToCloudflare,
 } from "./provision/cloudflare-dns-publish.js";
+import { projectDnsOverwriteGate } from "./provision/dns-ownership.js";
 import { manifestHostnames, readManifest } from "./scaffold/manifest.js";
 import { CloudflareApi, type CloudflareZone } from "./utils/cloudflare-api.js";
 import { CoolifyApi } from "./utils/coolify-api.js";
@@ -293,6 +294,9 @@ export interface DnsPublishOptions {
   /** Coolify server name or uuid to take the public IP from. Only
    *  needed when more than one server is registered. */
   server?: string;
+  /** `--overwrite-dns`: replace existing A/AAAA records hatchkit has no
+   *  record of for this project (provision/dns-ownership.ts). */
+  overwriteDns?: boolean;
 }
 
 export async function runDnsPublish(options: DnsPublishOptions): Promise<void> {
@@ -381,6 +385,15 @@ export async function runDnsPublish(options: DnsPublishOptions): Promise<void> {
   let updated = 0;
   let unchanged = 0;
   const failed: string[] = [];
+  // The hostnames come from the manifest, a file in the repository:
+  // a record that is already there and points elsewhere is replaced
+  // only with evidence it is this project's, or the operator's yes.
+  const overwriteGate = await projectDnsOverwriteGate({
+    projectName: manifest.name,
+    projectDir: options.projectDir,
+    overwrite: options.overwriteDns,
+    dryRun: options.dryRun,
+  });
 
   // One publish call per hostname: each resolves its own covering zone,
   // so aliases living under a different apex (legacy domains) work
@@ -394,6 +407,7 @@ export async function runDnsPublish(options: DnsPublishOptions): Promise<void> {
         cf,
         domain: host,
         dryRun: options.dryRun,
+        overwriteGate,
       });
       created += res.created;
       updated += res.updated;
@@ -413,12 +427,24 @@ export async function runDnsPublish(options: DnsPublishOptions): Promise<void> {
   if (failed.length > 0) {
     console.log(`  Failed:    ${chalk.red(failed.length)}`);
   }
+  if (overwriteGate.refused.length > 0) {
+    console.log(
+      `  ${options.dryRun ? "Needs confirmation" : "Left alone"}: ${chalk.yellow(overwriteGate.refused.length)}`,
+    );
+    for (const r of overwriteGate.refused) console.log(chalk.dim(`    ${r}`));
+  }
   if (!options.dryRun && (created > 0 || updated > 0)) {
     console.log(
       chalk.dim(
         "\n  Run `hatchkit sync` so Coolify/Traefik routes the hostnames too;\n" +
           "  verify propagation with: dig +short <hostname>",
       ),
+    );
+  }
+  if (!options.dryRun && overwriteGate.refused.length > 0) {
+    throw new Error(
+      `${overwriteGate.refused.length} existing DNS record(s) not overwritten: ${overwriteGate.refused.join("; ")}. ` +
+        "If these hostnames are this project's, re-run with --overwrite-dns.",
     );
   }
   if (failed.length > 0) {

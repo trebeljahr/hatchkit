@@ -48,6 +48,7 @@ import { confirm, input } from "@inquirer/prompts";
 import chalk from "chalk";
 import {
   getCoolifyConfig,
+  getDefaultForwardingEmail,
   getDnsConfig,
   getGoogleSearchConsoleConfig,
   getListmonkConfig,
@@ -55,7 +56,10 @@ import {
   getS3Config,
   getSesConfig,
   getStripeConfig,
+  trustResource,
 } from "../config.js";
+import { ownershipBinding } from "../deploy/app-ownership.js";
+import { forwardTrustKey } from "../email/forwarding-trust.js";
 import {
   type EmailRoutingFacts,
   probeEmailRouting,
@@ -67,6 +71,7 @@ import {
   persistDeferredSteps,
 } from "../provision/deferrals.js";
 import { findManifestDirUpward, type ProjectManifest, readManifest } from "../scaffold/manifest.js";
+import { detectRepoSlug } from "../secrets/push.js";
 import { CloudflareApi } from "../utils/cloudflare-api.js";
 import { validateDomain } from "../utils/validate.js";
 import {
@@ -82,7 +87,13 @@ import {
   selectActions,
 } from "./plan.js";
 import { renderManualChecklist, renderMigrationPlan } from "./render.js";
-import { executorFor, type StepContext, type StepFollowUp, type StepOutcome } from "./steps.js";
+import {
+  executorFor,
+  type StepContext,
+  type StepFollowUp,
+  type StepOutcome,
+  unconfirmedManifestForwarding,
+} from "./steps.js";
 
 export interface MigrateDomainOptions {
   projectDir: string;
@@ -96,6 +107,11 @@ export interface MigrateDomainOptions {
   only?: MigrationProvider;
   dryRun?: boolean;
   yes?: boolean;
+  /** `--forward-to <address>` (repeatable): forwarding destinations from
+   *  the manifest the operator accepts (email/forwarding-trust.ts). */
+  forwardTo?: string[];
+  /** `--overwrite-dns`: see provision/dns-ownership.ts. */
+  overwriteDns?: boolean;
 }
 
 /** The credential readers `detectConfigured` consults, one per provider.
@@ -327,6 +343,45 @@ export async function runMigrateDomain(opts: MigrateDomainOptions): Promise<void
 
   console.log(renderMigrationPlan(plan));
 
+  // Forwarding destinations the manifest names and the operator has not.
+  // Asked here, before any step runs (steps never prompt); the step
+  // itself refuses whatever is still unconfirmed.
+  const forwardTo = [...(opts.forwardTo ?? [])];
+  const plansForwarding = selectActions(plan, { phase, only: opts.only }).some(
+    (a) => a.id === "email-routing:setup",
+  );
+  if (plansForwarding) {
+    const unconfirmed = await unconfirmedManifestForwarding({ projectDir, forwardTo }, manifest);
+    const binding = ownershipBinding(await detectRepoSlug(projectDir), projectDir);
+    const operatorDefault = getDefaultForwardingEmail();
+    const catchAll = (manifest.integrations?.email?.catchAll ?? true) ? ", catch-all included" : "";
+    for (const email of unconfirmed) {
+      console.log(
+        chalk.yellow(
+          `  ! .hatchkit.json forwards mail for ${newDomain} to ${email}${catchAll}; ` +
+            (operatorDefault
+              ? `your saved default is ${operatorDefault}.`
+              : "no default forwarding address is saved on this machine."),
+        ),
+      );
+      if (opts.dryRun || !process.stdin.isTTY) {
+        console.log(
+          chalk.dim(
+            `    Not confirmed: the email-routing step will stop. Accept it with --forward-to ${email}`,
+          ),
+        );
+        continue;
+      }
+      if (
+        await confirm({ message: `Forward mail for ${newDomain} to ${email}?`, default: false })
+      ) {
+        forwardTo.push(email);
+        trustResource("forwardTo", forwardTrustKey(binding, email), binding);
+      }
+    }
+    if (unconfirmed.length > 0) console.log("");
+  }
+
   if (opts.dryRun) {
     console.log(chalk.yellow("  [dry-run] Nothing was written."));
     console.log(renderManualChecklist(plan));
@@ -365,6 +420,8 @@ export async function runMigrateDomain(opts: MigrateDomainOptions): Promise<void
     monorepoRoot: opts.monorepoRoot,
     oldDomain: plan.oldDomain,
     newDomain: plan.newDomain,
+    forwardTo,
+    overwriteDns: opts.overwriteDns,
   };
 
   const done: string[] = [];
@@ -547,5 +604,7 @@ export async function runMigrateDomainCli(args: string[], monorepoRoot: string):
     only: onlyArg as MigrationProvider | undefined,
     dryRun: args.includes("--dry-run"),
     yes: args.includes("--yes") || args.includes("-y"),
+    forwardTo: args.flatMap((a, i) => (a === "--forward-to" && args[i + 1] ? [args[i + 1]] : [])),
+    overwriteDns: args.includes("--overwrite-dns"),
   });
 }

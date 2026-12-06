@@ -25,6 +25,7 @@
 import chalk from "chalk";
 import { mergeSpfRecord, parseSpfIncludes } from "../email/spf.js";
 import { type CloudflareApi, unquoteTxtContent } from "../utils/cloudflare-api.js";
+import type { DnsOverwriteGate } from "./dns-ownership.js";
 
 export interface PublishDnsRecord {
   type: "TXT" | "MX" | "CNAME" | "A" | "AAAA";
@@ -63,6 +64,8 @@ export interface PublishDnsRecordsResult {
   created: number;
   updated: number;
   unchanged: number;
+  /** Existing A/AAAA records `overwriteGate` did not let this run change. */
+  refused: number;
   /** Records the helper refused to write (e.g. MX missing priority,
    *  unsupported types). Surfaced for human follow-up. */
   skippedExtra: string[];
@@ -90,6 +93,10 @@ export interface PublishDnsRecordsOptions {
    *  "would create" / "would update". `createdRecords` ids are empty
    *  for would-create rows. */
   dryRun?: boolean;
+  /** Asked before an existing A/AAAA record gets a different value
+   *  (dns-ownership.ts). A refused record is left as it is and counted
+   *  in `refused`. Absent: every record is upserted. */
+  overwriteGate?: DnsOverwriteGate;
 }
 
 /**
@@ -111,6 +118,7 @@ export async function publishDnsRecordsToCloudflare(
   let created = 0;
   let updated = 0;
   let unchanged = 0;
+  let refused = 0;
   const skippedExtra: string[] = [];
   const createdRecords: CreatedDnsRecord[] = [];
   const mergedSpf: Array<{ name: string }> = [];
@@ -119,15 +127,40 @@ export async function publishDnsRecordsToCloudflare(
     const fqdn = record.name;
 
     if (record.type === "A" || record.type === "AAAA") {
+      const proxied = record.proxied ?? true;
+      if (opts.overwriteGate) {
+        const existing = await opts.cf.findRecord(zone.id, fqdn, record.type);
+        if (
+          existing &&
+          (existing.content !== record.value || (existing.proxied ?? false) !== proxied) &&
+          !(await opts.overwriteGate.allowOverwrite(
+            zone.id,
+            {
+              id: existing.id,
+              type: record.type,
+              name: fqdn,
+              content: existing.content,
+              proxied: existing.proxied,
+            },
+            { content: record.value, proxied },
+          ))
+        ) {
+          refused += 1;
+          continue;
+        }
+      }
       const res = await opts.cf.upsertRecord(zone.id, {
         type: record.type,
         name: fqdn,
         content: record.value,
-        proxied: record.proxied ?? true,
+        proxied,
         dryRun: opts.dryRun,
       });
       tally(res);
-      if (res.created) createdRecords.push({ id: res.id, name: fqdn, type: record.type });
+      if (res.created) {
+        createdRecords.push({ id: res.id, name: fqdn, type: record.type });
+        opts.overwriteGate?.noteCreated(fqdn);
+      }
       log(record, fqdn, res);
       continue;
     }
@@ -214,6 +247,7 @@ export async function publishDnsRecordsToCloudflare(
     created,
     updated,
     unchanged,
+    refused,
     skippedExtra,
     createdRecords,
     mergedSpf,

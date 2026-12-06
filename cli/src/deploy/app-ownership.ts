@@ -23,7 +23,7 @@
  */
 
 import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { LedgerStep } from "../utils/run-ledger.js";
 import { COOLIFY_PLACEHOLDER_REPOSITORY, hookRepositoryOf } from "./coolify-deploy-hook.js";
 
@@ -53,6 +53,25 @@ function samePath(a: string, b: string): boolean {
   return real(a) === real(b);
 }
 
+/** Is this run ledger about the repository (or directory) hatchkit runs
+ *  in? A ledger is found by the manifest's `name`, which the repository
+ *  controls, so a step in it counts as evidence only when the ledger
+ *  also recorded this repository or this directory: `create`'s GitHub
+ *  repo or scaffold path, or the manifest `adopt` wrote. */
+export function ledgerTiedTo(
+  steps: readonly LedgerStep[],
+  repoSlug: string | undefined,
+  projectDir: string,
+): boolean {
+  const slug = repoSlug?.toLowerCase();
+  return steps.some(
+    (s) =>
+      (s.kind === "github" && !!slug && s.repo.toLowerCase() === slug) ||
+      (s.kind === "scaffold" && samePath(s.path, projectDir)) ||
+      (s.kind === "manifest" && samePath(dirname(s.path), projectDir)),
+  );
+}
+
 /** Pure. Null when nothing outside the manifest ties the app to the repo. */
 export function appOwnershipEvidence(input: {
   uuid: string;
@@ -70,13 +89,11 @@ export function appOwnershipEvidence(input: {
     return "repository";
   }
   const steps = input.ledgerSteps;
-  if (steps.some((s) => s.kind === "coolifyApp" && s.uuid === input.uuid)) {
-    const tied = steps.some(
-      (s) =>
-        (s.kind === "github" && !!slug && s.repo.toLowerCase() === slug) ||
-        (s.kind === "scaffold" && samePath(s.path, input.projectDir)),
-    );
-    if (tied) return "ledger";
+  if (
+    steps.some((s) => s.kind === "coolifyApp" && s.uuid === input.uuid) &&
+    ledgerTiedTo(steps, input.repoSlug, input.projectDir)
+  ) {
+    return "ledger";
   }
   if (input.trusted[input.uuid] === ownershipBinding(input.repoSlug, input.projectDir)) {
     return "trusted";

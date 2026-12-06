@@ -1,6 +1,7 @@
 import chalk from "chalk";
 import { getCoolifyConfig, getDnsConfig } from "../config.js";
 import type { Surface } from "../prompts.js";
+import type { DnsOverwriteGate } from "../provision/dns-ownership.js";
 import { CloudflareApi } from "../utils/cloudflare-api.js";
 import { composeServicesOf, validateComposeServices } from "../utils/compose.js";
 import type { ApplicationCreateInput } from "../utils/coolify-api.js";
@@ -759,7 +760,15 @@ function dnsRecoveryRecipe(domain: string, ips: PublicIps, extra: string[] = [])
 /** Upsert A and/or AAAA records for `domain` on Cloudflare. Either
  *  IP being undefined is fine — we only upsert what we've got, so a
  *  v6-only deploy gets just an AAAA record and v4-only gets just an A. */
-export async function wireDns(domain: string, ips: PublicIps): Promise<DnsWireResult> {
+export async function wireDns(
+  domain: string,
+  ips: PublicIps,
+  /** Asked before an existing record gets a different value
+   *  (provision/dns-ownership.ts). `sync` passes one: its hostnames come
+   *  from the manifest. Create and adopt take the domain from the
+   *  operator and pass none. */
+  overwriteGate?: DnsOverwriteGate,
+): Promise<DnsWireResult> {
   const empty = (caveat?: CoolifyCaveat): DnsWireResult => ({
     managed: false,
     createdV4: false,
@@ -861,7 +870,7 @@ export async function wireDns(domain: string, ips: PublicIps): Promise<DnsWireRe
   };
   const upsertFailures: string[] = [];
   if (ips.v4) {
-    const r = await upsertOne(cf, zone.id, "A", domain, ips.v4);
+    const r = await upsertOne(cf, zone.id, "A", domain, ips.v4, overwriteGate);
     if (r) {
       result.recordIdV4 = r.id;
       result.createdV4 = r.created;
@@ -871,7 +880,7 @@ export async function wireDns(domain: string, ips: PublicIps): Promise<DnsWireRe
     }
   }
   if (ips.v6) {
-    const r = await upsertOne(cf, zone.id, "AAAA", domain, ips.v6);
+    const r = await upsertOne(cf, zone.id, "AAAA", domain, ips.v6, overwriteGate);
     if (r) {
       result.recordIdV6 = r.id;
       result.createdV6 = r.created;
@@ -946,10 +955,39 @@ async function upsertOne(
   type: "A" | "AAAA",
   domain: string,
   content: string,
+  overwriteGate?: DnsOverwriteGate,
 ): Promise<{ id: string; created: boolean } | undefined> {
+  if (overwriteGate) {
+    try {
+      const existing = await cf.findRecord(zoneId, domain, type);
+      if (
+        existing &&
+        (existing.content !== content || existing.proxied !== true) &&
+        !(await overwriteGate.allowOverwrite(
+          zoneId,
+          {
+            id: existing.id,
+            type,
+            name: domain,
+            content: existing.content,
+            proxied: existing.proxied,
+          },
+          { content, proxied: true },
+        ))
+      ) {
+        return undefined;
+      }
+    } catch (err) {
+      console.log(
+        chalk.red(`  Cloudflare: ${type} ${domain} lookup failed: ${(err as Error).message}`),
+      );
+      return undefined;
+    }
+  }
   const spinner = ora(`Cloudflare: upserting ${type} ${domain} → ${content}`).start();
   try {
     const res = await cf.upsertRecord(zoneId, { type, name: domain, content, proxied: true });
+    if (res.created) overwriteGate?.noteCreated(domain);
     if (res.created) spinner.succeed(`Cloudflare: created ${type} ${domain} → ${content}`);
     else if (res.updated) spinner.succeed(`Cloudflare: updated ${type} ${domain} → ${content}`);
     else spinner.succeed(`Cloudflare: ${type} ${domain} → ${content} already correct`);

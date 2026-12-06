@@ -101,6 +101,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import chalk from "chalk";
 import { getCoolifyConfig, getTrustedCoolifyApps, trustCoolifyApp } from "../config.js";
+import { projectDnsOverwriteGate } from "../provision/dns-ownership.js";
 import {
   logManifestMigrationNotes,
   manifestHostnames,
@@ -202,6 +203,9 @@ export interface SyncOptions {
   /** `--trust-apps`: accept the located Coolify apps as this
    *  repository's and remember it (deploy/app-ownership.ts). */
   trustApps?: boolean;
+  /** `--overwrite-dns`: replace existing A/AAAA records hatchkit has no
+   *  record of for this project (provision/dns-ownership.ts). */
+  overwriteDns?: boolean;
   /** Trigger a Coolify redeploy of every app sync changed.
    *
    *  Needed to actually finish a repair: Coolify regenerates a
@@ -1110,10 +1114,29 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
           [...locations.values()].map((l) => l.uuid),
         );
         const ips = await discoverPublicIps(api, server.uuid, server.ip);
+        // The hostnames come from the manifest: a record that is
+        // already there and points elsewhere is replaced only with
+        // evidence it is this project's (provision/dns-ownership.ts).
+        const overwriteGate = await projectDnsOverwriteGate({
+          projectName: manifest.name,
+          projectDir: opts.projectDir,
+          overwrite: opts.overwriteDns,
+          noPrompt: opts.json,
+          log: (line) => {
+            if (!opts.json) console.log(chalk.yellow(line));
+          },
+        });
         for (const host of dnsHostnames) {
-          const res = await wireDns(host, ips);
+          const refusedBefore = overwriteGate.refused.length;
+          const res = await wireDns(host, ips, overwriteGate);
+          if (overwriteGate.refused.length > refusedBefore) continue;
           if (res.managed) dnsUpserted.push(host);
           else if (res.caveat) errors.push(`dns ${host}: ${res.caveat.reason}`);
+        }
+        if (overwriteGate.refused.length > 0) {
+          errors.push(
+            `dns: existing record(s) not overwritten: ${overwriteGate.refused.join("; ")}. hatchkit has no record of them for this project; re-run with --overwrite-dns if these hostnames are this project's`,
+          );
         }
       } catch (err) {
         errors.push(`dns: ${(err as Error).message}`);
@@ -2417,6 +2440,7 @@ export async function runSyncCli(args: string[]): Promise<void> {
   const traefikDrain = !args.includes("--no-traefik-drain");
   const yes = args.includes("--yes") || args.includes("-y");
   const trustApps = args.includes("--trust-apps");
+  const overwriteDns = args.includes("--overwrite-dns");
   const dirArg = ((): string | undefined => {
     const i = args.findIndex((a) => a === "--dir");
     if (i >= 0 && args[i + 1]) return args[i + 1];
@@ -2439,6 +2463,7 @@ export async function runSyncCli(args: string[]): Promise<void> {
     traefikDrain,
     yes,
     trustApps,
+    overwriteDns,
   });
   if (json) {
     console.log(JSON.stringify(result, null, 2));

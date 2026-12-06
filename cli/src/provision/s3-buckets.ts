@@ -46,7 +46,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import chalk from "chalk";
-import { getDnsConfig } from "../config.js";
+import { getDnsConfig, getTrustedResources, trustResource } from "../config.js";
 import {
   type BucketCors,
   MANIFEST_FILENAME,
@@ -54,11 +54,14 @@ import {
   patchManifest,
   readManifest,
 } from "../scaffold/manifest.js";
+import { detectRepoSlug } from "../secrets/push.js";
 import { CloudflareApi, type R2CorsRule } from "../utils/cloudflare-api.js";
 import { dotenvxSet } from "../utils/dotenvx-safe.js";
 import { locateEnvFile, resolveEnvFileTarget, resolveEnvSearchRoot } from "../utils/env-files.js";
+import { RunLedger } from "../utils/run-ledger.js";
 import { deleteSecret, getCloudflareTokenValue, getSecret, SECRET_KEYS } from "../utils/secrets.js";
 import ora from "../utils/spinner.js";
+import { ensureBucketOwnership } from "./bucket-ownership.js";
 import { readEnvKeys } from "./write-env.js";
 
 export type EnvPrefix = "R2" | "S3" | "AWS";
@@ -108,6 +111,9 @@ export interface ProvisionS3Opts {
   /** Skip the edge Cache Rule for the custom domain
    *  (provision/r2-cache-rule.ts). Default: ensure it. */
   skipCacheRule?: boolean;
+  /** `--trust-buckets`: accept a bucket that already exists as this
+   *  repository's and remember it (provision/bucket-ownership.ts). */
+  trustBuckets?: boolean;
 }
 
 export interface ProvisionS3Result {
@@ -380,6 +386,46 @@ export async function provisionS3ForProject(opts: ProvisionS3Opts): Promise<Prov
     }
     throw err;
   }
+
+  // A bucket that was already there: its name came from the manifest, so
+  // before its CORS rule, its public domain or a key for it is touched
+  // it needs evidence from outside the manifest (bucket-ownership.ts).
+  await ensureBucketOwnership(
+    {
+      buckets: [
+        {
+          name: assetsBucketName,
+          existed: assetsBucket.existed,
+          namedByOperator: opts.assetsBucketName !== undefined,
+        },
+        ...(stateBucket
+          ? [
+              {
+                name: stateBucketName,
+                existed: stateBucket.existed,
+                namedByOperator: opts.stateBucketName !== undefined,
+              },
+            ]
+          : []),
+      ],
+      accountId,
+      repoSlug: await detectRepoSlug(opts.projectDir),
+      projectDir: opts.projectDir,
+      ledgerSteps: RunLedger.load(projectName)?.steps ?? [],
+      trusted: getTrustedResources("r2Bucket"),
+      trustBuckets: opts.trustBuckets,
+    },
+    {
+      confirm: process.stdin.isTTY
+        ? async (message) => {
+            const { confirm } = await import("@inquirer/prompts");
+            return confirm({ message, default: false });
+          }
+        : null,
+      trust: (key, binding) => trustResource("r2Bucket", key, binding),
+      log: (line) => console.log(chalk.yellow(line)),
+    },
+  );
 
   // 2. Public URL for the assets bucket. Prefer a custom domain on a
   //    Cloudflare zone we own; fall back to the managed r2.dev URL.
