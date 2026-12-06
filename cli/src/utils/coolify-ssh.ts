@@ -32,6 +32,7 @@
 import { spawn } from "node:child_process";
 
 import type { CoolifyServer } from "./coolify-api.js";
+import { sshTargetProblem } from "./ssh-destination.js";
 
 export interface CoolifyServerSshTarget {
   /** Stable Coolify UUID (falls back to the numeric id stringified when
@@ -56,8 +57,13 @@ export interface CoolifyServerSshTarget {
  *   · ConnectTimeout — fail fast on unreachable hosts
  *   · ServerAliveInterval/CountMax — kill hung SSH sessions instead of
  *     waiting indefinitely on a half-open TCP connection
+ *   · `--` before the destination — user and host come from Coolify's
+ *     API; nothing after `--` is read as an option (`-oProxyCommand=…`
+ *     would run a local command). See ssh-destination.ts.
+ *
+ * Exported for the test that pins the argument order.
  */
-function sshArgs(target: CoolifyServerSshTarget, connectTimeoutSec = 5): string[] {
+export function sshArgs(target: CoolifyServerSshTarget, connectTimeoutSec = 5): string[] {
   return [
     "-o",
     "BatchMode=yes",
@@ -71,6 +77,7 @@ function sshArgs(target: CoolifyServerSshTarget, connectTimeoutSec = 5): string[
     "ServerAliveCountMax=2",
     "-p",
     String(target.port),
+    "--",
     `${target.user}@${target.host}`,
   ];
 }
@@ -105,6 +112,16 @@ export async function sshExec(
   command: string,
   opts: { stdin?: string; timeoutMs?: number; connectTimeoutSec?: number } = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  // Checked here, at the spawn, so every caller is covered: targets
+  // from Coolify's API and targets read back from a run ledger.
+  const problem = sshTargetProblem(target);
+  if (problem) {
+    return {
+      exitCode: 255,
+      stdout: "",
+      stderr: `hatchkit did not start ssh: ${problem}. The value came from Coolify's server record (or the run ledger); check it there.`,
+    };
+  }
   const args = [...sshArgs(target, opts.connectTimeoutSec ?? 5), command];
   return new Promise((resolve) => {
     const child = spawn("ssh", args, {
@@ -179,7 +196,10 @@ export function resolveSshTarget(
     uuid: server.uuid ?? String(server.id),
     user: server.user || "root",
     host,
-    port: typeof server.port === "number" && server.port > 0 ? server.port : 22,
+    port:
+      typeof server.port === "number" && server.port > 0 && server.port <= 65535
+        ? Math.trunc(server.port)
+        : 22,
   };
 }
 

@@ -13,6 +13,7 @@
   "test-google-oauth.ts",
   "test-keys-rotate.ts",
   "test-keys-check.ts",
+  "test-ssh-destination.ts",
   "test-secrets-rotate.ts",
   "test-secrets-rotate-providers.ts",
   "test-secrets-global.ts",

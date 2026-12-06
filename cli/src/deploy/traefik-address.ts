@@ -61,6 +61,8 @@ export async function resolveTraefikAddress(input: TraefikAddressInput): Promise
   if (host?.transport === "tailscale") {
     const peer = host.target.replace(/^[^@]*@/, "");
     try {
+      // The peer goes on a command line; a leading `-` would be a flag.
+      if (!isIP(peer) && !HOSTNAME.test(peer)) throw new Error("not a host name");
       const ip = await (input.tailnetIpv4 ?? tailnetIpv4)(peer);
       if (isTailnetIpv4(ip))
         return { ok: true, address: ip, source: "tailnet", detail: `tailnet address of ${peer}` };

@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import chalk from "chalk";
 import { getCloudflareProvisioner, getStore } from "../config.js";
 import { deleteSecret, getSecret, SECRET_KEYS, setSecret } from "../utils/secrets.js";
+import { assertSshDestination } from "../utils/ssh-destination.js";
 
 export const WORKER_MODULES = [
   "worker.mjs",
@@ -78,7 +79,22 @@ export interface MonitorDeps {
 
 function sshExec(target: string, command: string, input: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", target, command]);
+    let destination: string;
+    try {
+      destination = assertSshDestination(target);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const child = spawn("ssh", [
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "ConnectTimeout=15",
+      "--",
+      destination,
+      command,
+    ]);
     let stdout = "";
     const timer = setTimeout(() => child.kill(), 180_000);
     child.stdout.on("data", (chunk) => {

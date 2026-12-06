@@ -266,7 +266,7 @@ function recipeFor(step: LedgerStep, ledgerName: string): string | null {
         `# manual (legacy): if a 'GHCR' entry remains under Servers → Private Registries (uuid ${step.uuid}), delete it from the Coolify UI`,
       );
     case "coolifyGhcrSshLogin":
-      return `ssh -p ${step.port} ${shellEscape(`${step.user}@${step.host}`)} 'docker logout ghcr.io'`;
+      return `ssh -p ${shellEscape(String(step.port))} -- ${shellEscape(`${step.user}@${step.host}`)} 'docker logout ghcr.io'`;
     case "terraformApplied":
       return `cd ${shellEscape(step.stackDir)} && TF_WORKSPACE=${shellEscape(workspaceName(step.tfvarsPath))} terraform destroy -var-file=${shellEscape(step.tfvarsPath)}`;
     case "coolifyEnv":
