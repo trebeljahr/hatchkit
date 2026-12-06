@@ -227,7 +227,8 @@ app image through the repository's own pipeline:
   `dependabot.yml` (grouped minor/patch updates weekly after a 7-day cooldown,
   grouped security fixes as they appear, no majors) and a daily
   `dependency-updates.yml` that tests the oldest grouped Dependabot PR,
-  squash-merges it and starts `build-and-deploy`. Turn on Dependabot alerts and
+  squash-merges it and starts `build-and-deploy`. It leaves a PR that changes
+  anything but `package.json` files and lockfiles for a person. Turn on Dependabot alerts and
   security updates for the repository too.
 - An app nobody pushes to: run `cli/src/templates/base-refresh/base-refresh.yml`
   by hand. It rebuilds the live commit on a fresh base, deploys it after tests and

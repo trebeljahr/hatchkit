@@ -1,0 +1,36 @@
+# Starts deps-land.yml for a pushed deps/ branch.
+#
+# A workflow that runs on push is read from the pushed commit, so it must not
+# be the one that checks and lands the branch. This one only asks GitHub to
+# run deps-land.yml from main, where the branch cannot change it. Its token
+# may start workflows and nothing else.
+#
+# A push made with GITHUB_TOKEN (deps-land's rebased branches) starts no
+# workflow; deps-land dispatches itself for those.
+name: deps-trigger
+run-name: deps-trigger ${{ github.ref_name }}
+
+on:
+  push:
+    branches: ["deps/**"]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start deps-land on main for this branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          gh workflow run deps-land.yml --repo "$REPO" --ref "$DEFAULT_BRANCH" -f branch="$BRANCH"
+          echo "deps-land started for $BRANCH: https://github.com/$REPO/actions/workflows/deps-land.yml" >> "$GITHUB_STEP_SUMMARY"

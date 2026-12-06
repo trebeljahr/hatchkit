@@ -1,19 +1,41 @@
 # Dependency autopilot: lands the branches that Claude on the hq box pushes.
 # The box scans GitHub's main every morning, a Claude session applies the
-# updates on deps/<date> and pushes the branch. This workflow runs the repo's
-# checks on it, then fast-forwards main (never a merge, never a force push) and,
-# when docs/ changed, starts the docs release (deploy.yml), because a push made
-# with GITHUB_TOKEN starts no push workflows. When main moved meanwhile it rebases onto main, pushes the result
+# updates on deps/<date> and pushes the branch.
+#
+# This workflow starts only through workflow_dispatch, so GitHub always takes
+# this file from main: a deps branch cannot change its own checks or the code
+# that lands it. deps-trigger.yml (on push to deps/**) starts it for a pushed
+# branch; it holds no other right than starting workflows.
+#
+# What it does: run the repo's checks on the branch (its code runs with a
+# read-only token, no secrets and no shared cache), then fast-forward main
+# (never a merge, never a force push) and, when docs/ changed, start the docs
+# release (deploy.yml), because a push made with GITHUB_TOKEN starts no push
+# workflows. When main moved meanwhile it rebases onto main, pushes the result
 # as a new deps/ branch and runs itself again on it, so nothing lands untested.
-# deps/<date>-major branches only run the checks; they land when Rico says so
-# (hq: `deps-state land <repo> <date>`, which dispatches this with land=true).
-# No pull requests. The box reads the outcome from this workflow's runs.
+#
+# What lands without a person (.github/scripts/deps-diff-scope.mjs decides):
+#   deps/<date>                 dependency files only: lockfiles, the dependency
+#                               fields of package.json, overrides, Node version
+#                               files, FROM lines. Anything else fails the
+#                               `scope` job and waits for Rico.
+#   deps/<date>-major           never: checks only.
+#   deps/<date>-major-approved  Rico said land (hq: `deps-state land <repo>
+#                               <date>` pushes this name): anything outside
+#                               .github/.
+#   reviewed=true               Rico read the diff and dispatched this by hand
+#                               (`gh workflow run deps-land.yml -f branch=<b>
+#                               -f reviewed=true`): no limit. GitHub still
+#                               refuses a workflow change pushed with
+#                               GITHUB_TOKEN; land those from a checkout.
+#
+# No pull requests. The box reads the outcome from this workflow's runs: the
+# file name, the run name `deps-land <branch>`, the conclusion, and the names
+# of failed jobs and steps. Keep those.
 name: deps-land
-run-name: deps-land ${{ inputs.branch || github.ref_name }}
+run-name: deps-land ${{ inputs.branch }}
 
 on:
-  push:
-    branches: ["deps/**"]
   workflow_dispatch:
     inputs:
       branch:
@@ -23,9 +45,13 @@ on:
         description: land it after the checks
         type: boolean
         default: true
+      reviewed:
+        description: Rico read the diff. Lands a -major branch and changes outside dependency files
+        type: boolean
+        default: false
 
 concurrency:
-  group: deps-land-${{ inputs.branch || github.ref_name }}
+  group: deps-land-${{ inputs.branch }}
   cancel-in-progress: false
 
 permissions:
@@ -38,32 +64,83 @@ jobs:
       branch: ${{ steps.t.outputs.branch }}
       sha: ${{ steps.t.outputs.sha }}
       land: ${{ steps.t.outputs.land }}
+      scope: ${{ steps.t.outputs.scope }}
     steps:
       - id: t
+        name: Read the branch and decide what may land
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           IN_BRANCH: ${{ inputs.branch }}
           IN_LAND: ${{ inputs.land }}
-          REF_NAME: ${{ github.ref_name }}
-          PUSH_SHA: ${{ github.sha }}
+          IN_REVIEWED: ${{ inputs.reviewed }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = push ]; then
-            branch=$REF_NAME; sha=$PUSH_SHA
-            case "$branch" in *-major) land=false ;; *) land=true ;; esac
-          else
-            branch=$IN_BRANCH; land=$IN_LAND
-            sha=$(gh api "repos/$REPO/git/ref/heads/$branch" --jq .object.sha)
+          # Dispatched from another ref, this file would be that ref's copy.
+          if [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::deps-land runs from $DEFAULT_BRANCH only, not from $REF"; exit 1
           fi
-          case "$branch" in deps/*) ;; *) echo "only deps/ branches"; exit 1 ;; esac
-          { echo "branch=$branch"; echo "sha=$sha"; echo "land=$land"; } >> "$GITHUB_OUTPUT"
-          echo "$branch at $sha, land=$land"
+          branch=$IN_BRANCH
+          if ! [[ "$branch" =~ ^deps/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::only deps/ branches"; exit 1
+          fi
+          sha=$(gh api "repos/$REPO/git/ref/heads/$branch" --jq .object.sha)
+          # deps: dependency files only. code: Rico approved the batch, anything
+          # outside .github/. any: Rico read the diff.
+          if [ "$IN_REVIEWED" = true ]; then scope=any
+          elif [[ "$branch" =~ -approved(-rebased[0-9]+)?$ ]]; then scope=code
+          else scope=deps
+          fi
+          land=$IN_LAND
+          # A major waits for Rico: its -approved copy or reviewed=true lands.
+          if [[ "$branch" == *-major ]] && [ "$IN_REVIEWED" != true ]; then land=false; fi
+          { echo "branch=$branch"; echo "sha=$sha"; echo "land=$land"; echo "scope=$scope"; } >> "$GITHUB_OUTPUT"
+          echo "$branch at $sha, land=$land, scope=$scope"
+
+  # The diff against main, read by main's copy of the script. Nothing from the
+  # branch runs here. A branch that will not land is only reported on.
+  scope:
+    needs: [target]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Only dependency files changed, or Rico approved the rest
+        env:
+          SHA: ${{ needs.target.outputs.sha }}
+          LAND: ${{ needs.target.outputs.land }}
+          SCOPE: ${{ needs.target.outputs.scope }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin "$DEFAULT_BRANCH" "$SHA"
+          base=$(git merge-base "origin/$DEFAULT_BRANCH" "$SHA")
+          rc=0
+          node .github/scripts/deps-diff-scope.mjs "$base" "$SHA" "$SCOPE" | tee "$RUNNER_TEMP/scope.txt" || rc=$?
+          [ "$rc" -ne 0 ] || exit 0
+          {
+            echo "### Outside what lands without a person (scope: $SCOPE)"
+            echo '```'; cat "$RUNNER_TEMP/scope.txt"; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$rc" -eq 1 ] || exit "$rc"
+          if [ "$LAND" != true ]; then
+            echo "::notice::not landing; the branch changes more than dependency files (see the summary)"; exit 0
+          fi
+          echo "::error::this branch changes more than may land unattended (see the summary). Rico: read the diff, then dispatch deps-land with reviewed=true"
+          exit 1
 
   # Checks: the jobs of ci.yml, the docs build of deploy.yml, the starter and
   # gitleaks.yml. Those workflows run on push to main, which a push by
   # GITHUB_TOKEN does not start, so they run here before the landing.
+  #
+  # These jobs install and run the branch's dependencies while the run itself
+  # belongs to main. So no job here saves a cache (setup-node without `cache:`):
+  # a cache written by a bad package would be read by the next run on main.
   check:
     needs: [target]
     runs-on: ubuntu-latest
@@ -84,8 +161,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -124,6 +199,9 @@ jobs:
 
           hatchkit explain --json | parse_json
 
+      - name: Workflow script tests
+        run: node --test .github/scripts/deps-diff-scope.test.mjs
+
       - name: Typecheck
         run: pnpm --filter hatchkit run typecheck
 
@@ -148,8 +226,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -278,8 +354,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -397,7 +471,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
       - run: pnpm --filter @hatchkit/mcp run typecheck
@@ -477,7 +550,7 @@ jobs:
         run: gitleaks git . --redact --verbose --exit-code 1
 
   land:
-    needs: [target, check, scaffold-build, stamp-build, packed-install, docs, starter, gitleaks]
+    needs: [target, scope, check, scaffold-build, stamp-build, packed-install, docs, starter, gitleaks]
     if: needs.target.outputs.land == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -493,6 +566,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ needs.target.outputs.branch }}
           SHA: ${{ needs.target.outputs.sha }}
+          REVIEWED: ${{ inputs.reviewed }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -522,6 +596,6 @@ jobs:
             echo "::error::$BRANCH does not rebase onto main cleanly"; exit 1
           fi
           git push -q origin "HEAD:refs/heads/$next"
-          gh workflow run deps-land.yml --ref main -f branch="$next" -f land=true
+          gh workflow run deps-land.yml --ref main -f branch="$next" -f land=true -f reviewed="$REVIEWED"
           git push -q origin --delete "$BRANCH" || true
           echo "main moved: rebased onto $(git rev-parse --short origin/main) as $next, checks run again"

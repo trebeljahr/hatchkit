@@ -30,6 +30,7 @@ on:
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - ".github/workflows/ci.yml"
+      - ".github/scripts/**"
   pull_request:
     paths:
       - "cli/**"
@@ -39,7 +40,13 @@ on:
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - ".github/workflows/ci.yml"
+      - ".github/scripts/**"
   workflow_dispatch:
+
+# Every job only reads the repository. Without this block the token gets the
+# repository's default rights, which can be read and write.
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -96,6 +103,10 @@ jobs:
           parse_json < "$doctor_json"
 
           hatchkit explain --json | parse_json
+
+      # What deps-land.yml lets a dependency branch change without review.
+      - name: Workflow script tests
+        run: node --test .github/scripts/deps-diff-scope.test.mjs
 
       - name: Typecheck
         run: pnpm --filter hatchkit run typecheck

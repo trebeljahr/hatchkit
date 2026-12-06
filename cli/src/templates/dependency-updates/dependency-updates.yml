@@ -11,7 +11,12 @@ name: dependency-updates
 # .github/, and add `workflow_dispatch:` to build-and-deploy.yml.
 #
 # Never lands: a major update, an ungrouped PR, a PR with a commit that is not
-# Dependabot's, or a PR whose checks fail. Those stay open for a person.
+# Dependabot's, a PR that changes anything but package.json files and
+# lockfiles, or a PR whose checks fail. Those stay open for a person.
+#
+# This workflow starts on a schedule or by hand, so GitHub reads it from the
+# default branch: a pull request cannot change the checks or the landing. Do
+# not add a `pull_request` or `push` trigger to it.
 
 on:
   schedule:
@@ -49,6 +54,16 @@ jobs:
                      --jq '[.commits[].authors[].login | select(. != "dependabot[bot]")] | length')
           if [ "$others" != "0" ]; then
             echo "::warning::PR #$number has commits that are not Dependabot's: left for a person"; exit 0
+          fi
+          # A commit's author is only a name anyone with push access can write,
+          # so the files decide too: an npm update touches manifests and
+          # lockfiles, never workflows, scripts or source.
+          outside=$(gh pr view "$number" --repo "$REPO" --json files,changedFiles --jq '
+            ([.files[].path | select(test("(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|package-lock\\.json|npm-shrinkwrap\\.json|yarn\\.lock)$") | not)]
+             + (if (.files | length) != .changedFiles then ["(more files than the list shows)"] else [] end))
+            | join(", ")')
+          if [ -n "$outside" ]; then
+            echo "::warning::PR #$number changes more than package.json files and lockfiles ($outside): left for a person"; exit 0
           fi
           echo "PR #$number at $sha"
           echo "number=$number" >> "$GITHUB_OUTPUT"

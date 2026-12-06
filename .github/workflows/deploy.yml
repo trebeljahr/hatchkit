@@ -3,8 +3,12 @@
 # build   Export docs/, carry the hashed files of the two releases before it
 #         (scripts/carry-static.mjs, from the live /release-assets.json),
 #         write _headers/_redirects/releases.json and check the Workers Free
-#         limits (scripts/docs-worker-files.mjs), then `wrangler versions
-#         upload`. Nothing is live yet.
+#         limits (scripts/docs-worker-files.mjs). Hands docs/out to `upload`
+#         as an artifact. This job installs and runs the docs' dependencies,
+#         so it gets no secret.
+# upload  `wrangler versions upload` of that artifact. Nothing is live yet.
+#         Installs nothing from the docs' lockfile: only the pinned wrangler
+#         runs next to CLOUDFLARE_API_TOKEN.
 # deploy  `wrangler versions deploy <version>@100%`, then wait until the
 #         homepage and /version.json name this commit (scripts/verify-release.mjs).
 #
@@ -69,10 +73,10 @@ jobs:
     if: github.repository == 'trebeljahr/hatchkit' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'build' || inputs.operation == 'release')
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    outputs:
-      version_id: ${{ steps.upload.outputs.version_id }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -100,6 +104,41 @@ jobs:
           node scripts/write-version.mjs docs/out "$RELEASE_SHA"
           node scripts/carry-static.mjs --site "$SITE" --out docs/out --release "$RELEASE_SHA" --keep 2
           node scripts/docs-worker-files.mjs docs/out "$RELEASE_SHA"
+      # _headers and _redirects are plain names, but keep dotfiles too: the
+      # upload job must send exactly what this job checked.
+      - name: Hand the export to the upload job
+        uses: actions/upload-artifact@v7
+        with:
+          name: docs-out
+          path: docs/out
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+  # No install and no build here: the only third-party code that runs next to
+  # the Cloudflare token is the pinned wrangler.
+  upload:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version_id: ${{ steps.upload.outputs.version_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Fetch the export
+        uses: actions/download-artifact@v7
+        with:
+          name: docs-out
+          path: docs/out
+      - name: The export names this commit
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: grep -q "$RELEASE_SHA" docs/out/version.json
       - id: upload
         name: Upload a version without activating it
         working-directory: docs
@@ -121,11 +160,11 @@ jobs:
           echo "Uploaded version $version_id for $RELEASE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
-    needs: build
+    needs: upload
     if: >-
       always() && !cancelled() &&
       github.repository == 'trebeljahr/hatchkit' && github.ref == 'refs/heads/main' &&
-      (((github.event_name == 'push' || inputs.operation == 'release') && needs.build.result == 'success') ||
+      (((github.event_name == 'push' || inputs.operation == 'release') && needs.upload.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -139,7 +178,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          VERSION_ID: ${{ (github.event_name == 'push' || inputs.operation == 'release') && needs.build.outputs.version_id || inputs.version_id }}
+          VERSION_ID: ${{ (github.event_name == 'push' || inputs.operation == 'release') && needs.upload.outputs.version_id || inputs.version_id }}
           TARGET_SHA: ${{ (github.event_name == 'push' || inputs.operation == 'release') && github.sha || inputs.target_sha }}
           WRANGLER_SEND_METRICS: "false"
         run: |
