@@ -2155,6 +2155,7 @@ async function executePlan(
     if (plan.wireCoolify && plan.deploymentMode === "coolify" && remoteUrl) {
       try {
         const { wireProjectIntoCoolify } = await import("./deploy/coolify-app.js");
+        const { aliasTrustedOrigins } = await import("./deploy/trusted-origins.js");
         // publicService resolution: manifest persistence wins (explicit
         // / persisted user choice on re-runs), else surface-derived
         // default, else compose-file inference. The third fallback
@@ -2247,6 +2248,14 @@ async function executePlan(
           // their origins in TRUSTED_ORIGINS on the server app. A static
           // adopt has no server to trust anything, so it passes none.
           nativeClientFeatures: plan.surfaces === "static" ? [] : plan.features,
+          // A re-adopted project keeps its aliases on the client's
+          // routing (above), so the server has to trust them too.
+          aliasOrigins: aliasTrustedOrigins({
+            domain: plan.domain,
+            aliases: state.existingManifest?.aliases,
+            surfaces: plan.surfaces,
+            topology,
+          }),
         });
         // Record only the bits we actually created. wireProjectIntoCoolify
         // returns explicit `*Created` flags exactly so adopt can guard

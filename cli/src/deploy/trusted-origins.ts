@@ -367,8 +367,8 @@ export async function pushNativeOriginsToServerApps(args: {
   api: CoolifyApi;
   apps: ReadonlyArray<{ uuid: string; name: string; role: RoutedApp["role"]; created?: boolean }>;
   features: readonly string[];
-  /** From {@link aliasTrustedOrigins}. Only `sync` and `update` pass it:
-   *  `create` and `adopt` deploy a manifest that has no aliases yet. */
+  /** From {@link aliasTrustedOrigins}. `sync`, `update` and a re-`adopt`
+   *  pass it; `create` deploys a manifest that has no aliases yet. */
   aliasOrigins?: readonly string[];
   surfaces?: string;
   dryRun?: boolean;
@@ -466,6 +466,46 @@ export async function pushNativeOriginsForProject(args: {
     dryRun: args.dryRun,
     yes: args.yes,
   });
+}
+
+export interface TrustedOriginsGap {
+  app: string;
+  /** Wanted origins the live value lacks. Empty when `hidden`. */
+  missing: string[];
+  /** The token can't read env values, so nothing could be compared. */
+  hidden: boolean;
+}
+
+/** Read-only: which origins the project needs (native shells, alias
+ *  hostnames) that TRUSTED_ORIGINS on each server app does not name.
+ *  `hatchkit doctor`'s view of what the next `sync` would append.
+ *
+ *  Returns `null` when there is nothing to compare: the project wants no
+ *  origin, is not on Coolify, has no server, or its server app does not
+ *  exist yet. A value that only lives in a committed `.env.production`
+ *  (never pushed to Coolify) is invisible here, so a caller reports a
+ *  gap as a warning, not a failure. */
+export async function trustedOriginsGaps(args: {
+  api: Pick<CoolifyApi, "findApplicationByName" | "listAppEnvRows">;
+  projectDir: string;
+  manifest: ProjectManifest;
+}): Promise<{ wanted: string[]; apps: TrustedOriginsGap[] } | null> {
+  const { api, manifest } = args;
+  const wanted = wantedOrigins(manifest.features ?? [], aliasTrustedOrigins(manifest));
+  if (wanted.length === 0) return null;
+  const servers = await findServerAppsForProject({ api, projectDir: args.projectDir, manifest });
+  if (servers.length === 0) return null;
+  const apps: TrustedOriginsGap[] = [];
+  for (const server of servers) {
+    const live = await readTrustedOrigins(api, server.uuid);
+    if (live.kind === "hidden") {
+      apps.push({ app: server.name, missing: [], hidden: true });
+      continue;
+    }
+    const merge = mergeTrustedOrigins(live.kind === "value" ? live.value : undefined, wanted);
+    apps.push({ app: server.name, missing: merge.added, hidden: false });
+  }
+  return { wanted, apps };
 }
 
 /** The Coolify apps that run a project's server, located the way `sync`
@@ -576,7 +616,10 @@ type EnvRead = { kind: "absent" } | { kind: "hidden" } | { kind: "value"; value:
 
 /** The PRODUCTION TRUSTED_ORIGINS row. GET /envs mixes preview rows into
  *  the same list and the same key can appear in both. */
-async function readTrustedOrigins(api: CoolifyApi, appUuid: string): Promise<EnvRead> {
+async function readTrustedOrigins(
+  api: Pick<CoolifyApi, "listAppEnvRows">,
+  appUuid: string,
+): Promise<EnvRead> {
   const rows = await api.listAppEnvRows(appUuid);
   const row = rows.find((r) => r.key === TRUSTED_ORIGINS_KEY && !r.isPreview);
   if (!row) return { kind: "absent" };

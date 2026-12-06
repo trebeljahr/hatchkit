@@ -736,9 +736,13 @@ dashboard when the hostname no longer serves your app. `rename-domain` does not
 write to Coolify; the `sync` after it (which `migrate-domain` runs at cutover)
 adds the aliases the manifest then lists.
 
-`hatchkit create` and `adopt` do not add alias origins, because a new manifest
-has no aliases. `hatchkit doctor` does not check for a missing alias origin;
-`hatchkit sync --dry-run` shows the diff.
+`hatchkit adopt` on a project whose manifest already lists aliases adds them
+too. `hatchkit create` has none to add: a new manifest has no aliases.
+
+`hatchkit doctor`, run in the project, warns when `TRUSTED_ORIGINS` on the
+server app lacks a native-client or alias origin, and names each one. It is a
+warning because a list kept only in a committed `.env.production` is not
+visible in Coolify. `hatchkit sync --dry-run` shows the diff.
 
 See [Deployment topology](/docs/topology) for what the two topologies route,
 and for repairing a project deployed before 0.2.19.

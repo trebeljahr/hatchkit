@@ -94,6 +94,11 @@ export interface WireUpInput {
    *  env, with the same diff + confirmation `hatchkit sync` shows.
    *  Omit (or pass `[]`) for a project with no server. */
   nativeClientFeatures?: readonly string[];
+  /** `https://<alias>` origins (deploy/trusted-origins.ts
+   *  `aliasTrustedOrigins`) for a re-adopted project whose manifest
+   *  already lists aliases. Merged into TRUSTED_ORIGINS with the native
+   *  ones. */
+  aliasOrigins?: readonly string[];
 }
 
 /** Structural shape of a "do this next" hint that `wireProjectIntoCoolify`
@@ -612,11 +617,12 @@ export async function wireProjectIntoCoolify(input: WireUpInput): Promise<WireUp
     api,
     apps: provisioned,
     features: input.nativeClientFeatures ?? [],
+    aliasOrigins: input.aliasOrigins,
   });
   for (const o of nativeOrigins) {
     if (o.status === "failed" || o.status === "unreadable" || o.status === "needs-confirmation") {
       caveats.push({
-        title: `TRUSTED_ORIGINS not updated on ${o.app} — native clients will get 403 INVALID_ORIGIN`,
+        title: `TRUSTED_ORIGINS not updated on ${o.app} — ${o.added.join(", ") || "the origins it lacks"} will get 403 INVALID_ORIGIN`,
         reason: o.detail ?? `missing ${o.added.join(", ")} (${o.status})`,
         recovery: ["hatchkit sync --dry-run   # review the diff", "hatchkit sync --deploy"],
       });

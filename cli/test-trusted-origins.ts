@@ -56,6 +56,7 @@ const {
   serverAppsOf,
 } = await import("./src/deploy/trusted-origins.js");
 const { computeRoutingPlan } = await import("./src/deploy/routing.js");
+const { checkProjectTrustedOriginsState } = await import("./src/doctor.js");
 const { CoolifyApi } = await import("./src/utils/coolify-api.js");
 const { updateEnvExample } = await import("./src/scaffold/starter-files.js");
 const { _internals: renameInternals } = await import("./src/deploy/rename-domain.js");
@@ -766,6 +767,141 @@ await check("sync passes the manifest's alias origins to the origins pass", () =
   assert.match(text, /const aliasOrigins = aliasTrustedOrigins\(/);
   assert.match(text, /hasNativeClient\(manifest\.features\) \|\| aliasOrigins\.length > 0/);
   assert.match(text, /features: manifest\.features,\n\s+aliasOrigins,/);
+});
+
+console.log("\ndoctor — trusted origins:");
+
+/** A project dir with a manifest, and a Coolify stub holding one env
+ *  value per app name. */
+function doctorFixture(manifest: Record<string, unknown>, envByApp: Record<string, string | null>) {
+  const dir = mkdtempSync(join(tmpdir(), "trusted-origins-doctor-"));
+  writeFileSync(
+    join(dir, ".hatchkit.json"),
+    JSON.stringify({
+      version: 4,
+      name: "app",
+      domain: "app.example.dev",
+      surfaces: "fullstack",
+      topology: "single-origin",
+      coolifyRuntime: "image",
+      deploymentMode: "coolify",
+      features: [],
+      ...manifest,
+    }),
+  );
+  const asked: string[] = [];
+  const api = {
+    async findApplicationByName(name: string) {
+      asked.push(name);
+      return name in envByApp ? { uuid: `${name}-uuid`, name } : null;
+    },
+    async listAppEnvRows(uuid: string) {
+      asked.push(uuid);
+      const value = envByApp[uuid.replace(/-uuid$/, "")];
+      return value === null ? [] : [{ key: TRUSTED_ORIGINS_KEY, value, isPreview: false }];
+    },
+  };
+  return {
+    dir,
+    api: api as never,
+    asked,
+    done: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+await check("doctor: alias origin missing on the server app → warn naming it", async () => {
+  const f = doctorFixture(
+    { aliases: ["app.example.org"] },
+    { "app-client": "https://never.read.example", "app-server": "https://hand.example.dev" },
+  );
+  try {
+    const rows = await checkProjectTrustedOriginsState(f.dir, { api: f.api });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "warn");
+    assert.match(rows[0].detail ?? "", /"app-server" lacks https:\/\/app\.example\.org/);
+    assert.ok((rows[0].hint ?? []).some((h) => h.includes("hatchkit sync --dry-run")));
+    // Server app only.
+    assert.ok(!f.asked.includes("app-client-uuid"));
+  } finally {
+    f.done();
+  }
+});
+
+await check("doctor: key absent counts as missing; native origins are checked too", async () => {
+  const f = doctorFixture(
+    { aliases: ["app.example.org"], features: ["desktop"] },
+    { "app-server": null },
+  );
+  try {
+    const rows = await checkProjectTrustedOriginsState(f.dir, { api: f.api });
+    assert.equal(rows[0].status, "warn");
+    assert.match(rows[0].detail ?? "", /lacks app:\/\/-, https:\/\/app\.example\.org/);
+  } finally {
+    f.done();
+  }
+});
+
+await check("doctor: every origin trusted → ok", async () => {
+  const f = doctorFixture(
+    { aliases: ["app.example.org"] },
+    { "app-server": "https://hand.example.dev,https://app.example.org" },
+  );
+  try {
+    const rows = await checkProjectTrustedOriginsState(f.dir, { api: f.api });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "ok");
+  } finally {
+    f.done();
+  }
+});
+
+await check("doctor: no aliases and no native client → no row, Coolify not asked", async () => {
+  for (const manifest of [
+    {},
+    { aliases: ["site.example.org"], surfaces: "static" },
+    { aliases: ["api.example.org"], surfaces: "backend" },
+  ]) {
+    const f = doctorFixture(manifest, { "app-server": "", app: "" });
+    try {
+      assert.deepEqual(await checkProjectTrustedOriginsState(f.dir, { api: f.api }), []);
+      assert.deepEqual(f.asked, []);
+    } finally {
+      f.done();
+    }
+  }
+});
+
+await check("doctor: server app not created yet → no row", async () => {
+  const f = doctorFixture({ aliases: ["app.example.org"] }, {});
+  try {
+    assert.deepEqual(await checkProjectTrustedOriginsState(f.dir, { api: f.api }), []);
+  } finally {
+    f.done();
+  }
+});
+
+await check("doctor: a token that can't read values → skip, not a false ok", async () => {
+  const f = doctorFixture({ aliases: ["app.example.org"] }, { "app-server": "" });
+  try {
+    const api = {
+      ...(f.api as object),
+      async listAppEnvRows() {
+        return [{ key: TRUSTED_ORIGINS_KEY, value: undefined, isPreview: false }];
+      },
+    };
+    const rows = await checkProjectTrustedOriginsState(f.dir, { api: api as never });
+    assert.equal(rows[0].status, "skip");
+    assert.ok((rows[0].hint ?? []).join(" ").includes("https://app.example.org"));
+  } finally {
+    f.done();
+  }
+});
+
+await check("adopt passes a re-adopted manifest's alias origins to the shared push", () => {
+  const adopt = readFileSync(join(import.meta.dirname, "src/adopt.ts"), "utf-8");
+  assert.match(adopt, /aliasOrigins: aliasTrustedOrigins\(\{[^}]*existingManifest\?\.aliases/s);
+  const wire = readFileSync(join(import.meta.dirname, "src/deploy/coolify-app.ts"), "utf-8");
+  assert.match(wire, /aliasOrigins: input\.aliasOrigins,/);
 });
 
 console.log("\nsync env pass — .env.production TRUSTED_ORIGINS:");

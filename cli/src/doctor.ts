@@ -2297,6 +2297,7 @@ export async function collectDoctorResults(progress?: DoctorProgress): Promise<C
     project("email routing", checkProjectEmailRoutingState),
     project("public service", checkProjectPublicServiceState),
     project("routing", checkProjectRoutingState),
+    project("trusted origins", checkProjectTrustedOriginsState),
     project("client host", checkProjectClientHostState),
     project("auto-deploy", checkProjectCoolifyAutoDeployState),
     project("credential isolation", checkProjectCredentialIsolationState),
@@ -4035,6 +4036,92 @@ export async function checkProjectRoutingState(projectDir: string): Promise<Chec
       : {}),
   });
   return out;
+}
+
+/** Does the server's live TRUSTED_ORIGINS name every origin the project
+ *  is served from besides its primary domain: the native shells'
+ *  (mobile / desktop) and `https://<alias>` for each manifest alias?
+ *
+ *  A missing one is a page that loads and then cannot sign in (403
+ *  INVALID_ORIGIN, failed CORS preflight), which nothing else here
+ *  notices: routing, DNS and health are all fine. Read-only, one GET per
+ *  server app, and silent for a project that wants no extra origin. A
+ *  WARN, not a failure: a list kept only in a committed `.env.production`
+ *  never shows up in Coolify's fields. See deploy/trusted-origins.ts. */
+export async function checkProjectTrustedOriginsState(
+  projectDir: string,
+  opts: { api?: Pick<CoolifyApi, "findApplicationByName" | "listAppEnvRows"> } = {},
+): Promise<CheckResult[]> {
+  const { readManifestWithMigrationInfo } = await import("./scaffold/manifest.js");
+  const manifest = readManifestWithMigrationInfo(projectDir)?.manifest;
+  if (!manifest?.name || !manifest.domain) return [];
+  if (manifest.deploymentMode && manifest.deploymentMode !== "coolify") return [];
+
+  const { TRUSTED_ORIGINS_KEY, aliasTrustedOrigins, trustedOriginsGaps } = await import(
+    "./deploy/trusted-origins.js"
+  );
+  const { hasNativeClient } = await import("./scaffold/native-origins.js");
+  // Decide before touching Coolify, so most projects cost no request.
+  if (!hasNativeClient(manifest.features ?? []) && aliasTrustedOrigins(manifest).length === 0) {
+    return [];
+  }
+  let api = opts.api;
+  if (!api) {
+    const cfg = await getCoolifyConfig();
+    if (!cfg) return [];
+    api = new CoolifyApi({ url: cfg.url, token: cfg.token });
+  }
+  const name = `Project ${manifest.name} (trusted origins)`;
+  let gaps: Awaited<ReturnType<typeof trustedOriginsGaps>>;
+  try {
+    gaps = await trustedOriginsGaps({ api, projectDir, manifest });
+  } catch (err) {
+    return [
+      {
+        name,
+        status: "skip",
+        detail: `couldn't read ${TRUSTED_ORIGINS_KEY}: ${(err as Error).message.split("\n")[0]}`,
+      },
+    ];
+  }
+  if (!gaps) return [];
+  const lacking = gaps.apps.filter((a) => a.missing.length > 0);
+  const hidden = gaps.apps.filter((a) => a.hidden);
+  if (lacking.length > 0) {
+    return [
+      {
+        name,
+        status: "warn",
+        detail: lacking
+          .map((a) => `${TRUSTED_ORIGINS_KEY} on "${a.app}" lacks ${a.missing.join(", ")}`)
+          .join("; "),
+        hint: [
+          "A page or app shell loaded from one of those origins gets 403 INVALID_ORIGIN on sign-in,",
+          "and its API calls fail CORS. Routing and DNS look fine while this is broken.",
+          "See the diff (read-only): hatchkit sync --dry-run",
+          "Apply it and restart the server with the new list: hatchkit sync --deploy",
+          `Ignore this if the server reads ${TRUSTED_ORIGINS_KEY} from a committed .env.production that already names them.`,
+        ],
+      },
+    ];
+  }
+  if (hidden.length > 0) {
+    return [
+      {
+        name,
+        status: "skip",
+        detail: `this Coolify token can't read env values, so ${TRUSTED_ORIGINS_KEY} on ${hidden.map((a) => `"${a.app}"`).join(", ")} wasn't compared`,
+        hint: [`It should name: ${gaps.wanted.join(", ")}`],
+      },
+    ];
+  }
+  return [
+    {
+      name,
+      status: "ok",
+      detail: `${gaps.apps.map((a) => `"${a.app}"`).join(", ")} trust${gaps.apps.length === 1 ? "s" : ""} ${gaps.wanted.join(", ")}`,
+    },
+  ];
 }
 
 /** Verify that the commit Coolify clones actually contains the compose
