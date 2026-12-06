@@ -96,13 +96,14 @@ allow its actor. A job of such a run that still reaches a runner is killed.
 What a job can reach: it runs niced, as this user, with HOME set to a new
 directory that serve deletes when it stops, and an environment of HOME,
 CFFIXED_USER_HOME, PATH, LANG, USER, LOGNAME, SHELL, TMPDIR and DEVELOPER_DIR
-(RUSTUP_HOME and CARGO_HOME when ~/.rustup exists). So no tool finds your SSH
-keys, gh login, npm token, hatchkit config or keychain search list where it
+(RUSTUP_HOME and CARGO_HOME when ~/.rustup exists). So no tool finds your gh
+login, git or npm config, hatchkit config or keychain search list where it
 looks by default, and the job's signing keychain never enters your search
 list. This is not a sandbox: a job is still a process of this user. It can
-open any of your files by full path, ask the unlocked login keychain, and
-reach what your session runs (Tailscale, Docker). For a hard boundary run
-serve in a second macOS account or a VM.
+open any of your files by full path, use ssh (which reads your ~/.ssh
+whatever HOME says), ask the unlocked login keychain, and reach what your
+session runs (Tailscale, Docker). For a hard boundary run serve in a second
+macOS account or a VM.
 
 --parallel runs that many jobs at once (default 1). --keep-work keeps the job
 workspaces and the job home under ~/Library/Caches/hatchkit/mac-runner

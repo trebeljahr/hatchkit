@@ -12,8 +12,9 @@
  * and talk to what that user's session runs (the unlocked login keychain,
  * Tailscale, a local Docker). Two things narrow that:
  *   - runnerEnv gives it a throwaway home and no tokens, so no tool finds the
- *     operator's SSH keys, gh login, npm token, hatchkit config or keychain
- *     search list where it looks by default;
+ *     operator's gh login, git or npm config, hatchkit config or keychain
+ *     search list where it looks by default (ssh is the exception: OpenSSH
+ *     takes the home from the account, so it still reads ~/.ssh);
  *   - runRefusal keeps serve to runs the operator caused, so the code that
  *     runs here is code the operator pushed or dispatched.
  * A hard boundary is a second macOS account or a VM; see the docs.
