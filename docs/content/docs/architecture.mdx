@@ -77,6 +77,8 @@ A Linux server, a container or WSL often has no Secret Service running. hatchkit
 
 Unattended runs (no terminal) still need `HATCHKIT_KEYCHAIN_ACCESS=allow` to open the OS store, on every platform. Neither the environment variables nor the file store need it. `HATCHKIT_KEYCHAIN_ACCESS=deny` refuses the OS store and the file store alike; the operator MCP server sets it for every command it starts.
 
+The base URLs of Coolify, Listmonk, GlitchTip and Plausible must be `https://`: hatchkit sends an API token with every call. Plain `http://` is accepted for `localhost`, `.localhost`, `.test`, tailnet addresses (`100.64.0.0/10`) and `.ts.net` names. For another private host, list it: `HATCHKIT_INSECURE_HTTP_HOSTS=coolify.lan`. A stored `http://` URL from an older version is refused with the same message.
+
 Used by [dotenvx](https://dotenvx.com) to encrypt `.env.production` in the generated repo. The encrypted file is safe to commit, and should be — it is the at-rest store, see below.
 
 ### Where production values live at runtime

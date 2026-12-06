@@ -27,7 +27,7 @@ import {
 } from "./utils/secrets.js";
 import ora from "./utils/spinner.js";
 import { runSteps, type Step } from "./utils/step-runner.js";
-import { validateRequired, validateUrl } from "./utils/validate.js";
+import { assertServiceUrl, validateRequired, validateServiceUrl } from "./utils/validate.js";
 
 /** Sanity-check an S3 access/secret pair against shape rules. Returns
  *  a human-readable problem description, or null when the pair is fine.
@@ -621,12 +621,21 @@ export async function ensureGitHub(): Promise<void> {
 // Provider: Coolify
 // ---------------------------------------------------------------------------
 
+/** A stored URL the `ensure*` setup may keep. An `http://` URL from an
+ *  older version sends the token in clear text: say so and ask again. */
+function storedUrlUsable(service: string, url: string): boolean {
+  const result = validateServiceUrl(url);
+  if (result === true) return true;
+  console.log(chalk.yellow(`  The stored ${service} URL is not usable: ${result}`));
+  return false;
+}
+
 export async function ensureCoolify(): Promise<CoolifyConfig> {
   await migrateSecret("providers.coolify.token", SECRET_KEYS.coolifyToken);
   const existing = store.get("providers.coolify") as CoolifyMeta | undefined;
   const existingToken = await getSecret(SECRET_KEYS.coolifyToken);
 
-  if (existing?.status === "configured" && existingToken) {
+  if (existing?.status === "configured" && existingToken && storedUrlUsable("Coolify", existing.url)) {
     // Skip verification if checked within last 24 hours
     const lastVerified = existing.lastVerified ? new Date(existing.lastVerified).getTime() : 0;
     const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
@@ -652,7 +661,7 @@ export async function ensureCoolify(): Promise<CoolifyConfig> {
           await input({
             message: "Coolify dashboard URL:",
             default: s.url || existing?.url,
-            validate: (v) => validateUrl(v.trim()),
+            validate: (v) => validateServiceUrl(v.trim()),
           })
         ).trim(),
       }),
@@ -713,6 +722,7 @@ export async function getCoolifyConfig(): Promise<CoolifyConfig | null> {
   if (!meta || meta.status !== "configured") return null;
   const token = await getSecret(SECRET_KEYS.coolifyToken);
   if (!token) return null;
+  assertServiceUrl("Coolify", meta.url);
   return { ...meta, token };
 }
 
@@ -1917,7 +1927,11 @@ export async function ensureGlitchtip(): Promise<GlitchtipConfig> {
   const existing = store.get("providers.glitchtip") as GlitchtipMeta | undefined;
   const existingToken = await getSecret(SECRET_KEYS.glitchtipToken);
 
-  if (existing?.status === "configured" && existingToken) {
+  if (
+    existing?.status === "configured" &&
+    existingToken &&
+    storedUrlUsable("GlitchTip", existing.url)
+  ) {
     return { ...existing, token: existingToken };
   }
 
@@ -1943,7 +1957,7 @@ export async function ensureGlitchtip(): Promise<GlitchtipConfig> {
               s.url ||
               existing?.url ||
               (rootForGlitchtip ? `https://glitchtip.${rootForGlitchtip}` : ""),
-            validate: (v) => validateUrl(v.trim()),
+            validate: (v) => validateServiceUrl(v.trim()),
           })
         ).trim(),
       }),
@@ -2006,6 +2020,7 @@ export async function getGlitchtipConfig(): Promise<GlitchtipConfig | null> {
   if (!meta || meta.status !== "configured") return null;
   const token = await getSecret(SECRET_KEYS.glitchtipToken);
   if (!token) return null;
+  assertServiceUrl("GlitchTip", meta.url);
   return { ...meta, token };
 }
 
@@ -2017,7 +2032,11 @@ export async function ensurePlausible(): Promise<PlausibleConfig> {
   const existing = store.get("providers.plausible") as PlausibleMeta | undefined;
   const existingKey = await getSecret(SECRET_KEYS.plausibleApiKey);
 
-  if (existing?.status === "configured" && existingKey) {
+  if (
+    existing?.status === "configured" &&
+    existingKey &&
+    storedUrlUsable("Plausible", existing.url)
+  ) {
     return { ...existing, apiKey: existingKey };
   }
 
@@ -2039,7 +2058,7 @@ export async function ensurePlausible(): Promise<PlausibleConfig> {
           await input({
             message: "Plausible base URL:",
             default: s.url || existing?.url || "https://plausible.io",
-            validate: (v) => validateUrl(v.trim()),
+            validate: (v) => validateServiceUrl(v.trim()),
           })
         )
           .trim()
@@ -2103,6 +2122,7 @@ export async function getPlausibleConfig(): Promise<PlausibleConfig | null> {
   if (!meta || meta.status !== "configured") return null;
   const apiKey = await getSecret(SECRET_KEYS.plausibleApiKey);
   if (!apiKey) return null;
+  assertServiceUrl("Plausible", meta.url);
   return { ...meta, apiKey };
 }
 
@@ -2120,7 +2140,13 @@ export async function ensureListmonk(opts: { deploy?: boolean } = {}): Promise<L
   const existing = store.get("providers.listmonk") as ListmonkMeta | undefined;
   const existingToken = await getSecret(SECRET_KEYS.listmonkApiToken);
 
-  if (existing?.status === "configured" && existingToken && existing.apiUser && existing.url) {
+  if (
+    existing?.status === "configured" &&
+    existingToken &&
+    existing.apiUser &&
+    existing.url &&
+    storedUrlUsable("Listmonk", existing.url)
+  ) {
     return { ...existing, apiToken: existingToken };
   }
 
@@ -2164,7 +2190,7 @@ export async function ensureListmonk(opts: { deploy?: boolean } = {}): Promise<L
     await input({
       message: "Listmonk URL (e.g. https://newsletter.example.com):",
       default: existing?.url,
-      validate: (v) => validateUrl(v.trim()),
+      validate: (v) => validateServiceUrl(v.trim()),
     }),
   );
 
@@ -2226,6 +2252,7 @@ export async function getListmonkConfig(): Promise<ListmonkConfig | null> {
   if (!meta || meta.status !== "configured") return null;
   const apiToken = await getSecret(SECRET_KEYS.listmonkApiToken);
   if (!apiToken) return null;
+  assertServiceUrl("Listmonk", meta.url);
   return { ...meta, apiToken };
 }
 
