@@ -685,13 +685,50 @@ export async function runMigrateClient(opts: MigrateClientOptions): Promise<bool
       const prov = await getCloudflareProvisioner();
       if (!prov) throw new Error("provisioner vanished");
       console.log(chalk.dim(`  Building and uploading ${commit.slice(0, 7)} (first version)…`));
-      state.firstVersionId = await uploadFirstVersion({
-        projectDir: opts.projectDir,
-        plan,
-        commit,
-        token: prov.token,
+      // wrangler runs in the project directory: its build command, the
+      // project's .npmrc and pnpm hooks all see the token it is given.
+      // So it gets one that can edit this Worker and nothing else, made
+      // for this upload and revoked after it, never the operator token.
+      const { CloudflareApi } = await import("../utils/cloudflare-api.js");
+      const { maskId, mintWorkerDeployToken, withPropagationRetry } = await import(
+        "./cloudflare-deploy-token.js"
+      );
+      const operator = new CloudflareApi({ token: prov.token, accountId: prov.accountId });
+      const target = await operator.getWorker(prov.accountId, plan.worker);
+      if (!target) throw new Error(`Worker ${plan.worker} does not exist`);
+      const seed = await mintWorkerDeployToken(operator, {
         accountId: prov.accountId,
+        worker: plan.worker,
+        workerId: target.id,
+        check: withPropagationRetry((value) =>
+          new CloudflareApi({ token: value }).workerDeployRefusals(prov.accountId, plan.worker),
+        ),
       });
+      // Recorded first: a run killed during the upload leaves a token
+      // `hatchkit destroy` can still find and delete.
+      ledger.record({
+        kind: "cloudflareWorkerToken",
+        accountId: prov.accountId,
+        tokenId: seed.tokenId,
+        worker: plan.worker,
+      });
+      try {
+        state.firstVersionId = await uploadFirstVersion({
+          projectDir: opts.projectDir,
+          plan,
+          commit,
+          token: seed.value,
+          accountId: prov.accountId,
+        });
+      } finally {
+        await operator.deleteAccountToken(prov.accountId, seed.tokenId).catch(() => {
+          console.log(
+            chalk.yellow(
+              `  ! could not revoke the upload token ${seed.tokenName} (${maskId(seed.tokenId)}); delete it in the Cloudflare dashboard`,
+            ),
+          );
+        });
+      }
       saveState(state);
       console.log(chalk.green(`  ✓ version ${state.firstVersionId} active (no route yet)`));
     }

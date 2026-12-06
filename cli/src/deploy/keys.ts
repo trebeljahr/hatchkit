@@ -572,8 +572,10 @@ export async function pushProjectKeyToGh(projectName: string, repoSlug: string):
   try {
     const res = await exec(
       "gh",
-      ["secret", "set", "DOTENV_PRIVATE_KEY_PRODUCTION", "--repo", repoSlug, "--body", key],
-      { silent: true },
+      // The key goes in on stdin: argv is readable by every process on
+      // the machine for as long as gh runs.
+      ["secret", "set", "DOTENV_PRIVATE_KEY_PRODUCTION", "--repo", repoSlug],
+      { silent: true, input: key },
     );
     if (res.exitCode !== 0) {
       throw new Error(`gh secret set exited ${res.exitCode}: ${res.stderr.trim()}`);
