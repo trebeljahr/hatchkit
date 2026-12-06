@@ -552,8 +552,10 @@ def same(path):
   return hashlib.sha256(path.read_bytes()).hexdigest()==hashlib.sha256(content.encode()).hexdigest() and stat.st_mode&0o777==mode and stat.st_gid==group and stat.st_uid==0
  except OSError:return False
 changed=[str(path) for path in files if not same(path)]
+# The job's user must reach its key file: root's umask may not decide the folder's mode.
+if not folder.is_dir() or folder.stat().st_mode&0o777!=0o755:changed.append(str(folder))
 if p['dryRun']:print(json.dumps({'ok':True,'applied':False,'wouldWrite':changed}));sys.exit(0)
-folder.mkdir(mode=0o755,exist_ok=True)
+folder.mkdir(exist_ok=True);os.chown(folder,0,0);folder.chmod(0o755)
 for path,(content,mode,group) in files.items():
  if same(path):continue
  temp=path.with_name('.'+path.name+'.tmp')

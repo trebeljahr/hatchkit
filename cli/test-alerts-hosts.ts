@@ -367,6 +367,8 @@ const plain = (bindings: Binding[]) => bindings.filter((b) => b.type !== "secret
     { input: Buffer.from(encoded, "base64").toString() },
   );
   assert.equal(compiled.status, 0, compiled.stderr?.toString());
+  // The folder's mode is set, not left to root's umask: with 027 the job's user could not reach its key.
+  assert(Buffer.from(encoded, "base64").toString().includes("folder.chmod(0o755)"));
 
   // A later plain deploy and a host change keep the report.
   await deployMonitor(false, f.deps);
