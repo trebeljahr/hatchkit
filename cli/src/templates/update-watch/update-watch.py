@@ -616,6 +616,11 @@ def list_services(docker, services, skipped=None):
                            ' is a free Docker Hub namespace; a pull would fetch it from there. '
                            'Retag it as localhost/' + ref + ' and point the compose file at that name')
         candidates = [origin for origin in (original, baked) if origin and not derived(origin)]
+        if len(set(candidates)) > 1 and len({split_image(origin)[0] for origin in candidates}) == 1:
+            # Same upstream repository, another release: a rebuild on a newer base moves the
+            # image's own label, while the container label in the compose file still names the
+            # release it was first built from. The image is what runs.
+            candidates = [baked]
         if len(set(candidates)) > 1:
             skipped.append('Upstream advisory coverage in ' + name.lstrip('/') + ': conflicting upstream provenance')
             continue

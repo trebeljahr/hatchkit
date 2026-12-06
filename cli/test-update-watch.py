@@ -876,6 +876,18 @@ class RuntimeSecurityTests(unittest.TestCase):
         self.assertEqual(found,[])
         self.assertIn('conflicting upstream provenance',skipped[0])
 
+    def test_a_rebuild_on_a_newer_release_of_the_same_upstream_is_covered_by_the_image_label(self):
+        row=container('kuma','localhost/hatchkit-security/kuma:2',labels={'io.hatchkit.security.original-image':'louislam/uptime-kuma:2.5.7'})
+        fake=FakeDocker([row])
+        def docker(args,**kwargs):
+            result=fake(args,**kwargs)
+            # the compose file's container label still names the release of the first build
+            return result.rstrip()+'\t'+json.dumps('louislam/uptime-kuma:2.5.6')+'\n' if args[0]=='inspect' else result
+        skipped=[]
+        found,_=uw.list_services(docker,SERVICES,skipped)
+        self.assertEqual(skipped,[])
+        self.assertEqual((found[0]['service']['key'],found[0]['tag']),('uptime-kuma','2.5.7'))
+
     def test_bundled_store_is_checked_even_when_system_store_passes(self):
         def docker(args,**kwargs):
             if args[0]=='ps':return 'id'
