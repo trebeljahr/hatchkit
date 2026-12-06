@@ -19,7 +19,7 @@ Before recommending an operational command, run `hatchkit status --json`. Read `
 | `hatchkit overview --json` | Fleet resources and cross-provider inconsistencies |
 | `hatchkit inventory --json` | Infer project identity and inspect matching resources; `--save` writes a manifest |
 | `hatchkit backup status --json` | Actual captures, source validity, timers, and restore results |
-| `hatchkit keys show PROJECT --json` | Return a live dotenvx key, only when explicitly requested |
+| `hatchkit keys check PROJECT --json` | Where the dotenvx key is stored, whether it exists and fits the project. Never the key |
 
 Credential denial means a check is unverified. Do not report it as an invalid credential or a healthy check.
 
@@ -30,7 +30,7 @@ Credential denial means a check is unverified. Do not report it as an invalid cr
 - Keep `HATCHKIT_KEYCHAIN_ACCESS=deny` during automated work. Live access needs an authorized interactive run or explicit authorization for `HATCHKIT_KEYCHAIN_ACCESS=allow`.
 - After a denied credential read, stop that credential-dependent operation. Do not retry through another runtime or `/usr/bin/security`, weaken ACLs, or export credentials.
 - Run CLI tests through `pnpm --filter hatchkit test` or `pnpm --filter hatchkit exec node scripts/test.mjs test-<name>.ts`. The runner replaces the OS credential store (`src/utils/os-keyring`) with a temporary fixture store for tests and children. `HATCHKIT_CONF_DIR` and `HATCHKIT_KEYTAR_SERVICE` alone do not isolate the OS keychain.
-- Never print secrets without an explicit request. `keys show` and `hatchkit_keys_show` return secrets. Provider metadata belongs in config; credentials belong in the keychain.
+- Never print secrets without an explicit request. `keys show` prints a secret: it is for the user's terminal, do not run it. `hatchkit_keys_check` / `keys check` return no secret. Provider metadata belongs in config; credentials belong in the keychain.
 - `config reset` clears provider metadata and keychain entries. Confirm the intended reset before running it.
 - Review changes to existing deployments before applying them. Prefer supported `--dry-run` or `--recipe` paths. Dry-runs can still read hosts/providers and execute preflight probes.
 - Know the recovery path before a mutation. `destroy PROJECT --recipe` prints rollback steps. `gh-pages --undo --dry-run` and `cloudflare --undo --dry-run` preview their respective cleanup.
