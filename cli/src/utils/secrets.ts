@@ -45,12 +45,22 @@ export function secretEnvName(account: string): string {
 // runner redirects the os-keyring import to a fixture store, including in
 // children. The file backend opens no OS dialog, so it skips the guard.
 const keychainQueue = createKeychainQueue();
-async function withKeychain<T>(operation: (store: SecretBackend) => Promise<T>) {
+async function withKeychain<T>(operation: (store: SecretBackend, os: boolean) => Promise<T>) {
   if (secretStoreKind() === "file") {
-    return operation((await import("./file-secret-store.js")).default);
+    return operation((await import("./file-secret-store.js")).default, false);
   }
-  return keychainQueue(async () => operation((await import("./os-keyring.js")).default));
+  return keychainQueue(async () => operation((await import("./os-keyring.js")).default, true));
 }
+
+// Values this process already read from, or wrote to, the OS store. macOS
+// asks once per read of an item unless the person chose "Always Allow",
+// and one command reads the same token from several places (doctor reads
+// the Cloudflare operator token for DNS, R2 and Workers), so every repeat
+// was another dialog. A missing item is not remembered: reading it opens
+// no dialog, and a prompt may wait while the person stores it from another
+// terminal. The queue runs one operation at a time, so two concurrent
+// reads of one item make one backend read.
+const osValues = new Map<string, string>();
 
 // A service name is a namespace, not test isolation. Tests replace the
 // backend entirely; normal runs use the OS keychain under "hatchkit".
@@ -296,7 +306,14 @@ export async function getSecret(key: string): Promise<string | null> {
   const fromEnv = process.env[secretEnvName(key)]?.trim();
   if (fromEnv) return fromEnv;
   try {
-    return await withKeychain((store) => store.getPassword(SERVICE, key));
+    return await withKeychain(async (store, os) => {
+      if (!os) return store.getPassword(SERVICE, key);
+      const known = osValues.get(key);
+      if (known !== undefined) return known;
+      const value = await store.getPassword(SERVICE, key);
+      if (value) osValues.set(key, value);
+      return value;
+    });
   } catch (err) {
     throw describeKeychainError("read", key, err);
   }
@@ -304,7 +321,12 @@ export async function getSecret(key: string): Promise<string | null> {
 
 export async function setSecret(key: string, value: string): Promise<void> {
   try {
-    await withKeychain((store) => store.setPassword(SERVICE, key, value));
+    await withKeychain(async (store, os) => {
+      // Forget first: a failed write leaves the item in an unknown state.
+      osValues.delete(key);
+      await store.setPassword(SERVICE, key, value);
+      if (os && value) osValues.set(key, value);
+    });
   } catch (err) {
     throw describeKeychainError("write", key, err);
   }
@@ -312,7 +334,10 @@ export async function setSecret(key: string, value: string): Promise<void> {
 
 export async function deleteSecret(key: string): Promise<boolean> {
   try {
-    return await withKeychain((store) => store.deletePassword(SERVICE, key));
+    return await withKeychain((store) => {
+      osValues.delete(key);
+      return store.deletePassword(SERVICE, key);
+    });
   } catch (err) {
     throw describeKeychainError("delete", key, err);
   }

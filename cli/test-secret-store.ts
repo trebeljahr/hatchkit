@@ -100,6 +100,30 @@ try {
   rmSync(dir, { recursive: true, force: true });
 }
 
+// One OS-store read per item per process: on macOS every read of an item
+// can open a Keychain dialog. The fixture is changed behind the module's
+// back, so a second backend read would return the changed value.
+{
+  const fixture = (await import("./test-support/fixture-keyring.mjs")).default;
+  const service = process.env.HATCHKIT_KEYTAR_SERVICE ?? "hatchkit";
+  const account = "cloudflare:operator";
+  await setSecret(account, "first");
+  await fixture.setPassword(service, account, "changed-outside");
+  assert.equal(await getSecret(account), "first", "a value this process wrote is not re-read");
+  await setSecret(account, "second");
+  assert.equal(await getSecret(account), "second", "a write replaces the remembered value");
+  assert.equal(await deleteSecret(account), true);
+  assert.equal(await getSecret(account), null, "a delete forgets the value");
+
+  // A missing item is asked for again: it may be stored while a prompt waits.
+  await fixture.setPassword(service, account, "stored-later");
+  const [a, b] = await Promise.all([getSecret(account), getSecret(account)]);
+  assert.deepEqual([a, b], ["stored-later", "stored-later"]);
+  await fixture.setPassword(service, account, "changed-again");
+  assert.equal(await getSecret(account), "stored-later", "a value read once is not re-read");
+  await deleteSecret(account);
+}
+
 // Platform hints.
 const linux = describeKeychainError(
   "read",
@@ -124,4 +148,4 @@ const guarded = describeKeychainError(
 );
 assert.doesNotMatch(guarded.message, /Secret Service/);
 
-console.log("Secret store checks passed (env overrides, file store, platform hints).");
+console.log("Secret store checks passed (env overrides, file store, one read per item, platform hints).");
