@@ -466,7 +466,8 @@ export interface DeferredStepView {
 }
 
 const SAFE_PROJECT = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const SAFE_HOST = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const SAFE_HOST =
+  /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const MIGRATE_PHASES = ["prepare", "cutover", "cleanup"];
 const MIGRATE_PROVIDERS = [
   "files",

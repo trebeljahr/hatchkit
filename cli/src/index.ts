@@ -626,7 +626,9 @@ async function handleKeys(): Promise<void> {
       console.log(
         `  Stored:                 ${yn(result.found)}${result.storeError ? chalk.dim(`  ${result.storeError}`) : ""}`,
       );
-      console.log(`  .env.production:        ${result.envProduction.path ?? chalk.dim("not found")}`);
+      console.log(
+        `  .env.production:        ${result.envProduction.path ?? chalk.dim("not found")}`,
+      );
       console.log(`  Fits its public key:    ${yn(result.storedKeyMatchesPublicKey)}`);
       console.log(
         `  .env.keys:              ${result.envKeys.path ?? chalk.dim("not found")}${result.envKeys.entries > 1 ? chalk.yellow(`  (${result.envKeys.entries} keys on the line)`) : ""}`,

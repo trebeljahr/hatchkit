@@ -42,7 +42,10 @@ export const INSECURE_HTTP_HOSTS_ENV = "HATCHKIT_INSECURE_HTTP_HOSTS";
  *  the tailnet (WireGuard already encrypts it): loopback, `.localhost`,
  *  `.test`, the tailnet range 100.64.0.0/10 and MagicDNS `.ts.net`. */
 export function isPrivateHttpHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
   if (host === "localhost" || host === "::1") return true;
   if (host.endsWith(".localhost") || host.endsWith(".test") || host.endsWith(".ts.net")) {
     return true;

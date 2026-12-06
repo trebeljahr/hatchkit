@@ -635,7 +635,11 @@ export async function ensureCoolify(): Promise<CoolifyConfig> {
   const existing = store.get("providers.coolify") as CoolifyMeta | undefined;
   const existingToken = await getSecret(SECRET_KEYS.coolifyToken);
 
-  if (existing?.status === "configured" && existingToken && storedUrlUsable("Coolify", existing.url)) {
+  if (
+    existing?.status === "configured" &&
+    existingToken &&
+    storedUrlUsable("Coolify", existing.url)
+  ) {
     // Skip verification if checked within last 24 hours
     const lastVerified = existing.lastVerified ? new Date(existing.lastVerified).getTime() : 0;
     const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;

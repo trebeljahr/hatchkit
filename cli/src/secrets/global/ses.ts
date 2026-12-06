@@ -36,6 +36,7 @@ import { deriveSesSmtpPassword, probeSes, type SesAuth } from "../../provision/s
 import { SECRET_KEYS, setSecret } from "../../utils/secrets.js";
 import { redactErrorMessage } from "../audit.js";
 import type { NewCred, OldCred, VerifyOutcome } from "../types.js";
+import { type BackupHostSmtpDeps, planBackupHostSmtp, swapBackupHostSmtp } from "./backup-hosts.js";
 import {
   AWS_ACCESS_KEY_ID_SHAPE,
   AWS_SECRET_KEY_SHAPE,
@@ -44,11 +45,6 @@ import {
   promptPasted,
   rejectedLine,
 } from "./prompt.js";
-import {
-  type BackupHostSmtpDeps,
-  planBackupHostSmtp,
-  swapBackupHostSmtp,
-} from "./backup-hosts.js";
 import { checkSmtpAuth, type SmtpAuthOptions, type SmtpAuthResult } from "./smtp-auth.js";
 import type {
   ConsumerAuditEntry,
@@ -279,9 +275,7 @@ async function planListmonkService(ctx: GlobalRotationContext): Promise<Consumer
   try {
     const plan = await planListmonkSmtpSwap(oldId, auth);
     if (plan.matched === 0) {
-      return [
-        { ...base, status: "unchanged", reason: "no SMTP server logs in with the old key" },
-      ];
+      return [{ ...base, status: "unchanged", reason: "no SMTP server logs in with the old key" }];
     }
     return [
       {
@@ -320,9 +314,7 @@ async function updateListmonkService(
       { reloadDelayMs: deps.timing.delayMs },
     );
     if (res.matched === 0) {
-      return [
-        { ...base, status: "unchanged", reason: "no SMTP server logs in with the old key" },
-      ];
+      return [{ ...base, status: "unchanged", reason: "no SMTP server logs in with the old key" }];
     }
     // Blocked: ListMonk still sends with the old key, so this must hold
     // the revoke until the operator pastes the new login by hand.
