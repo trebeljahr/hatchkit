@@ -48,10 +48,37 @@
       ansible.builtin.debug:
         msg: "{{ ufw_status.stdout_lines }}"
 
-    - name: Lockdown complete
+    # UFW only filters the INPUT chain. Ports Docker publishes (8000, 6001,
+    # 6002 are published by Coolify's own containers) go through Docker's
+    # FORWARD rules and stay reachable after the rules above are gone,
+    # unless ufw-docker is installed or a cloud firewall closes them. So
+    # this playbook checks from the outside instead of assuming.
+    - name: Check from this machine whether port 8000 still answers
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host | default(inventory_hostname) }}"
+        port: 8000
+        state: stopped
+        timeout: 5
+      delegate_to: localhost
+      become: false
+      register: dashboard_port
+      failed_when: false
+
+    - name: Port 8000 is closed
       ansible.builtin.debug:
         msg: >
-          Bootstrap ports removed. Coolify dashboard is now only accessible
-          via its configured domain (HTTPS through Traefik) or via Tailscale
-          IP on port 8000. If you need to re-open temporarily, run:
-          ufw allow 8000/tcp
+          UFW rules removed and port 8000 does not answer from this machine.
+          The dashboard is reachable through its HTTPS domain only.
+      when: dashboard_port is not failed and (dashboard_port.msg | default('')) is not search('Timeout')
+
+    - name: Port 8000 is STILL OPEN
+      ansible.builtin.fail:
+        msg: >
+          The UFW rules are removed, but port 8000 on
+          {{ ansible_host | default(inventory_hostname) }} still answers from
+          this machine. Docker-published ports bypass UFW. Close it in the
+          cloud firewall (Terraform: coolify_bootstrapped = true, then apply)
+          or set ufw_docker_mitigation: true and run the hardening playbook.
+          If this machine reaches the host over Tailscale, check again from
+          a network outside the tailnet.
+      when: (dashboard_port.msg | default('')) is search('Timeout')

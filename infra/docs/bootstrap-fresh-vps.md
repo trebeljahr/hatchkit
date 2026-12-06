@@ -18,7 +18,8 @@
 ## Hetzner example
 Use `scripts/create-hetzner-server.sh` after setting:
 - `SSH_KEY_NAME`
-- optional `NAME`, `TYPE`, `LOCATION`, `FIREWALL`
+- `FIREWALL`: the name of a Hetzner Cloud firewall that allows 22, 80 and 443 only. The script stops without one: Docker-published ports (Coolify's dashboard on 8000) bypass UFW, so the cloud firewall is what keeps them closed. Reach the dashboard for the first setup through `ssh -L 8000:localhost:8000 root@<ip>`.
+- optional `NAME`, `TYPE`, `LOCATION`
 
 ## Minimal public ports after setup
 - `22/tcp`: SSH, or close publicly once Tailscale-only admin is in place.

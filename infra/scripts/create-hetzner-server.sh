@@ -27,8 +27,15 @@ args=(
   --label "$LABELS"
 )
 
+# A server without a cloud firewall exposes every port Docker publishes
+# (Coolify's dashboard on 8000 among them): Docker's own iptables rules
+# bypass UFW. So a firewall is required, not optional.
 if [[ -n "$FIREWALL" ]]; then
   args+=(--firewall "$FIREWALL")
+elif [[ "${ALLOW_NO_FIREWALL:-}" != "1" ]]; then
+  echo "Set FIREWALL to the name of a Hetzner Cloud firewall (hcloud firewall list)." >&2
+  echo "It should allow 22, 80 and 443 only. To create the server without one anyway, set ALLOW_NO_FIREWALL=1." >&2
+  exit 1
 fi
 
 echo "+ hcloud ${args[*]}"

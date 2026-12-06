@@ -1,3 +1,10 @@
 packages:
   - "cli"
   - "mcp"
+
+# A version must be public for three days before pnpm resolves it. Most
+# hijacked releases are pulled within hours; the dependency autopilot
+# (deps-land.yml) lands non-major updates on tests alone, so this wait is
+# its only review. Security fixes that cannot wait: add the package to
+# minimumReleaseAgeExclude for that one update.
+minimumReleaseAge: 4320
