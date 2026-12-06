@@ -44,12 +44,12 @@ import {
 } from "../../provision/write-env.js";
 import { readManifestWithMigrationInfo } from "../../scaffold/manifest.js";
 import { CoolifyApi } from "../../utils/coolify-api.js";
-import { readDotenv } from "../../utils/dotenv-read.js";
 import {
   DEV_ENV_FILE,
   DEV_LOCAL_ENV_FILE,
   findDevEnvSecrets,
 } from "../../utils/dev-env-secrets.js";
+import { readDotenv } from "../../utils/dotenv-read.js";
 import { locateEnvFile } from "../../utils/env-files.js";
 import { execOk } from "../../utils/exec.js";
 import { getSecret, SECRET_KEYS } from "../../utils/secrets.js";

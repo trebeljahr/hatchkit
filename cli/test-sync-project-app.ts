@@ -36,7 +36,7 @@ import { join } from "node:path";
 import Conf from "conf";
 import { setManifestRuntime, updateManifestIfComplete } from "./src/deploy/migrate-runtime.js";
 import { computeRoutingPlan, projectImageApp } from "./src/deploy/routing.js";
-import { type SyncOptions, locateSyncApps, runSync } from "./src/deploy/sync.js";
+import { locateSyncApps, runSync, type SyncOptions } from "./src/deploy/sync.js";
 import type { CoolifyApplication } from "./src/utils/coolify-api.js";
 import { SECRET_KEYS, setSecret } from "./src/utils/secrets.js";
 

@@ -118,7 +118,9 @@ import {
 } from "../utils/coolify-api.js";
 import { discoverPublicIps } from "../utils/coolify-server-ips.js";
 import { exec } from "../utils/exec.js";
+import { RunLedger } from "../utils/run-ledger.js";
 import ora from "../utils/spinner.js";
+import { appOwnershipEvidence, foreignAppMessage, ownershipBinding } from "./app-ownership.js";
 import { readWorkerName } from "./cloudflare.js";
 import { imageRefsForProject, provisionRoutedApp } from "./coolify.js";
 import { normalizeCoolifyGitRepository, wireDns } from "./coolify-app.js";
@@ -137,9 +139,7 @@ import {
   renderDeployedRef,
   summarizeDeployedRef,
 } from "./deployed-ref.js";
-import { appOwnershipEvidence, foreignAppMessage, ownershipBinding } from "./app-ownership.js";
 import { type EnvChange, type EnvPushApp, pushProductionEnv } from "./env-push.js";
-import { RunLedger } from "../utils/run-ledger.js";
 import {
   type CoolifyDeployApp,
   deployAppsFromRouted,
@@ -656,14 +656,22 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
     const trusted = getTrustedCoolifyApps();
     const foreign: Array<{ name: string; uuid: string; repository?: string }> = [];
     for (const found of new Map([...locations.values()].map((l) => [l.uuid, l])).values()) {
-      const facts = { uuid: found.uuid, repoSlug, projectDir: opts.projectDir, ledgerSteps, trusted };
+      const facts = {
+        uuid: found.uuid,
+        repoSlug,
+        projectDir: opts.projectDir,
+        ledgerSteps,
+        trusted,
+      };
       // The operator-side records first: they need no request.
       if (appOwnershipEvidence({ ...facts, appRepository: undefined })) continue;
       if (opts.trustApps && !opts.dryRun) {
         trustCoolifyApp(found.uuid, ownershipBinding(repoSlug, opts.projectDir));
         if (!opts.json) {
           console.log(
-            chalk.dim(`  Trusting ${found.name} (${found.uuid}) for ${repoSlug ?? opts.projectDir}`),
+            chalk.dim(
+              `  Trusting ${found.name} (${found.uuid}) for ${repoSlug ?? opts.projectDir}`,
+            ),
           );
         }
         continue;

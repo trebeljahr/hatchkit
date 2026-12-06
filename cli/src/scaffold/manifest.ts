@@ -28,7 +28,6 @@
  * default is to NOT include it.
  */
 
-import { assertManifestFields } from "./manifest-validate.js";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type CoolifyRuntime, DEFAULT_NEW_PROJECT_RUNTIME } from "../deploy/image-runtime.js";
@@ -49,6 +48,7 @@ import type {
 import type { DeferredStep } from "../provision/deferrals.js";
 import type { ProjectPorts } from "../utils/ports.js";
 import { legacyIdentifiers, type ProjectIdentifiers } from "./identifiers.js";
+import { assertManifestFields } from "./manifest-validate.js";
 
 export const MANIFEST_FILENAME = ".hatchkit.json";
 export const MANIFEST_VERSION = 5;

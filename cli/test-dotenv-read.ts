@@ -73,10 +73,7 @@ await expect("the fixture is really encrypted and has a key beside it", () => {
 });
 
 await expect("refuses a command substitution hidden in an encrypted value", () => {
-  assert.throws(
-    () => readDotenv(encryptedText, { privateKey }),
-    /inside an encrypted value/,
-  );
+  assert.throws(() => readDotenv(encryptedText, { privateKey }), /inside an encrypted value/);
   assert.equal(existsSync(marker), false);
 });
 
@@ -126,7 +123,9 @@ await expect("no other module hands a project file to dotenvx's parse, config or
       }
       if (!entry.name.endsWith(".ts") || path.endsWith(join("utils", "dotenv-read.ts"))) continue;
       const text = readFileSync(path, "utf-8");
-      for (const m of text.matchAll(/import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*"@dotenvx\/dotenvx"/g)) {
+      for (const m of text.matchAll(
+        /import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*"@dotenvx\/dotenvx"/g,
+      )) {
         if (/\b(parse|config|get)\b/.test(m[1])) offenders.push(path);
       }
       if (/import\(\s*"@dotenvx\/dotenvx"\s*\)/.test(text)) offenders.push(path);

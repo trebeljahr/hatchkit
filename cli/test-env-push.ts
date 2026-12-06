@@ -48,14 +48,14 @@ import { join } from "node:path";
 import Conf from "conf";
 import {
   type AdoptPlan,
-  type DetectedState,
   commitAndPushScaffold,
+  type DetectedState,
   lateEnvCommitFiles,
   pushAdoptProductionEnv,
 } from "./src/adopt.js";
 import { type EnvPushApp, pushProductionEnv } from "./src/deploy/env-push.js";
 import { commitDeployWiring } from "./src/deploy/github.js";
-import { type SyncOptions, runSync } from "./src/deploy/sync.js";
+import { runSync, type SyncOptions } from "./src/deploy/sync.js";
 import { CoolifyApi } from "./src/utils/coolify-api.js";
 import { SECRET_KEYS, setSecret } from "./src/utils/secrets.js";
 

@@ -33,7 +33,7 @@ import {
   TRAEFIK_DRAIN_TIMING,
   TRAEFIK_HEALTH,
 } from "./src/deploy/image-runtime.js";
-import { type SyncOptions, runSync } from "./src/deploy/sync.js";
+import { runSync, type SyncOptions } from "./src/deploy/sync.js";
 import {
   coolifyLabelsFrom,
   drainLabelState,

@@ -14,7 +14,8 @@
  * in sync, the operator-side ledger for tokens).
  */
 
-const HOSTNAME = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const HOSTNAME =
+  /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 /** Project names predate the kebab-case prompt rule in some adopted
  *  repos (pre-v5 manifests could hold a display name such as "My Cool
  *  App"), so spaces, dots and underscores stay allowed; path separators, `..`
