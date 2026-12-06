@@ -61,6 +61,15 @@ What `run` does, once an hour:
      (Kuma: also the data snapshot; Postgres: none needed, a minor release of
      one major reads the same data directory) and pauses that target until
      `clear`.
+     Routed hostnames (Traefik, discovery broker) are judged per app, not one by
+     one: an app chooses its own answers, so one app that answers 200 before the
+     swap and 503 after it must not be able to stop patches of the proxy. The
+     swap rolls back only when more than half of the apps that answered before
+     stopped answering (the new proxy is broken). Fewer are recorded on the
+     attempt as `flapped` and the patch stays. A rollback caused by routes
+     alone pauses the target for `routePauseHours` (24, doubling per repeat up
+     to 7 days) and then tries again by itself; every other failure waits for
+     `clear`.
      The daily digest lists landed patches under Fixed automatically and failures
      under Needs you.
 
@@ -325,8 +334,8 @@ def decide(kind, current, candidate, advisories, state, now, config, forced=None
     """-> (action, reason, fixes); action is 'patch', 'wait', 'none' or 'paused'."""
     if forced is not None:
         return 'patch', 'operator run', []
-    if (state or {}).get('paused'):
-        return 'paused', 'paused after a failed attempt; clear it after review', []
+    if is_paused(state, now):
+        return 'paused', paused_reason(state), []
     if candidate is None:
         return 'none', 'no newer patch release of %s' % fmt(current[:2]), []
     version, tag = candidate
@@ -434,20 +443,28 @@ def pull(ref):
 
 # ---------------------------------------------------------------- routes (Traefik)
 
-def routed_hosts(proxy_dir):
-    hosts = set()
+def route_sources(proxy_dir):
+    """Routed hostname -> what declares it: the container whose labels name it, or
+    the dynamic file. One app is one source, however many hostnames it has."""
+    sources = {}
     names = run(['docker', 'ps', '--format', '{{.Names}}']).stdout.split()
-    for name in names:
+    for name in sorted(names):
         labels = ((inspect(name) or {}).get('Config') or {}).get('Labels') or {}
         for key, value in labels.items():
             if key.startswith('traefik.http.routers.') and key.endswith('.rule'):
-                hosts.update(re.findall(r'Host\(`([^`]+)`\)', value))
+                for host in re.findall(r'Host\(`([^`]+)`\)', value):
+                    sources.setdefault(host, 'container:' + name)
     for path in sorted(Path(proxy_dir, 'dynamic').glob('*.y*ml')):
         try:
-            hosts.update(re.findall(r'Host\(`([^`]+)`\)', path.read_text()))
+            for host in re.findall(r'Host\(`([^`]+)`\)', path.read_text()):
+                sources.setdefault(host, 'file:' + path.name)
         except OSError:
             pass
-    return sorted(h for h in hosts if re.fullmatch(r'[A-Za-z0-9.-]+', h))
+    return {h: sources[h] for h in sorted(sources) if re.fullmatch(r'[A-Za-z0-9.-]+', h)}
+
+
+def routed_hosts(proxy_dir):
+    return sorted(route_sources(proxy_dir))
 
 
 def fetch_status(host):
@@ -465,6 +482,42 @@ def regressions(before, after):
     """Hosts that answered before and fail now. A host already failing is not news."""
     return sorted(h for h, code in before.items()
                   if code not in BAD_STATUS and after.get(h, '000') in BAD_STATUS)
+
+
+ROUTES_STOPPED = 'routes stopped answering: '
+
+
+def proxy_at_fault(before, worse, sources):
+    """True when the hosts that stopped answering say the proxy broke, not an app.
+
+    Every app picks its own status codes, so a single app can answer 200 before a
+    swap and 503 after it. A broken proxy fails the routes of most apps at once.
+    Hosts are counted per source (one container, one dynamic file): more than
+    half of the sources that answered before must have stopped."""
+    answering = {sources.get(h, h) for h, code in before.items() if code not in BAD_STATUS}
+    failing = {sources.get(h, h) for h in worse}
+    return len(failing) * 2 > len(answering)
+
+
+def route_sweep(before, sources, sleep=None):
+    """After a swap -> (problem or None, hosts that stopped answering but do not blame the proxy)."""
+    hosts = sorted(before)
+    worse = regressions(before, statuses(hosts))
+    if worse:
+        (sleep or time.sleep)(8)
+        again = statuses(worse)
+        worse = [h for h in worse if again.get(h, '000') in BAD_STATUS]
+    if not worse:
+        return None, []
+    if proxy_at_fault(before, worse, sources):
+        return ROUTES_STOPPED + ', '.join(worse[:8]), []
+    return None, worse
+
+
+def routes_only(problem, rollback_problem):
+    """The attempt failed on routed hostnames alone: nothing else was wrong with either proxy."""
+    return bool(problem) and problem.startswith(ROUTES_STOPPED) and (
+        rollback_problem is None or rollback_problem.startswith(ROUTES_STOPPED))
 
 
 # ---------------------------------------------------------------- policy pin
@@ -577,7 +630,8 @@ def patch_traefik(target, new_ref, force_rollback, log):
         traefik_canary(live, new_ref, workdir)
     log('canary passed')
     networks = sorted(live['NetworkSettings']['Networks'])
-    hosts = routed_hosts(proxy_dir)
+    sources = route_sources(proxy_dir)
+    hosts = sorted(sources)
     before = statuses(hosts)
     log('%d routed hosts checked before' % len(hosts))
     stamp = now_utc().strftime('%Y%m%dT%H%M%SZ')
@@ -600,27 +654,22 @@ def patch_traefik(target, new_ref, force_rollback, log):
     def verify(want_image):
         ok, state = wait_healthy(container, want_image, 120)
         if not ok:
-            return 'proxy not healthy on the expected image (%s)' % state.get('status')
+            return 'proxy not healthy on the expected image (%s)' % state.get('status'), []
         time.sleep(5)
-        after = statuses(hosts)
-        worse = regressions(before, after)
-        if worse:
-            time.sleep(8)
-            again = statuses(worse)
-            worse = [h for h in worse if again.get(h, '000') in BAD_STATUS]
-        if worse:
-            return 'routes stopped answering: ' + ', '.join(worse[:8])
-        return None
+        return route_sweep(before, sources)
 
+    flapped = []
     try:
         write_atomic(compose, new_text)
         code, missing = up()
         problem = 'compose up failed' if code else ('networks not reconnected: ' + ', '.join(missing) if missing else None)
-        problem = problem or verify(new_image)
+        if not problem:
+            problem, flapped = verify(new_image)
     except Exception as error:  # whatever broke, put the old proxy back
         problem = 'crashed during the swap: %s' % error
     if problem is None and not force_rollback:
-        return {'from': old_ref, 'to': new_ref, 'hostsChecked': len(hosts), 'backup': str(backup)}
+        return landed_detail({'from': old_ref, 'to': new_ref, 'hostsChecked': len(hosts), 'backup': str(backup)},
+                             flapped, log)
     reason = problem or 'operator test: forced rollback after every check passed'
     log('rolling back: ' + reason)
     write_atomic(compose, old_text)
@@ -628,16 +677,26 @@ def patch_traefik(target, new_ref, force_rollback, log):
         write_policy(policy_before)
     code, missing = up()
     rollback_problem = 'compose up failed' if code else ('networks not reconnected: ' + ', '.join(missing) if missing else None)
-    rollback_problem = rollback_problem or verify(old_image)
-    raise RolledBack(reason, rollback_problem, verified=problem is None)
+    rollback_problem = rollback_problem or verify(old_image)[0]
+    raise RolledBack(reason, rollback_problem, verified=problem is None,
+                     routes=routes_only(problem, rollback_problem))
+
+
+def landed_detail(detail, flapped, log):
+    """The patch stays; routes of a minority of apps that stopped answering are recorded on it."""
+    if flapped:
+        log('kept the patch; these routes stopped answering but most apps still answer: ' + ', '.join(flapped[:8]))
+        detail['flapped'] = flapped[:50]
+    return detail
 
 
 class RolledBack(PatchError):
-    def __init__(self, reason, rollback_problem, verified=False):
+    def __init__(self, reason, rollback_problem, verified=False, routes=False):
         super().__init__(reason)
         self.reason = reason
         self.rollback_problem = rollback_problem
         self.verified = verified
+        self.routes = routes  # routed hostnames were the only thing that failed
 
 
 # ---------------------------------------------------------------- Kuma
@@ -1580,7 +1639,8 @@ def patch_discovery(target, base_ref, force_rollback, log):
         with tempfile.TemporaryDirectory(dir=snap) as workdir:
             command_canary(live, new_ref, workdir, 'hatchkit-patch-canary-discovery', identity=True)
         log('canary passed')
-        hosts = routed_hosts(proxy_dir)
+        sources = route_sources(proxy_dir)
+        hosts = sorted(sources)
         before = statuses(hosts)
         log('%d routed hosts checked before' % len(hosts))
         backup = proxy_dir / 'backups' / ('docker-compose.before-service-patch-%s.yml'
@@ -1597,33 +1657,32 @@ def patch_discovery(target, base_ref, force_rollback, log):
         def verify(want_image):
             ok, state = wait_healthy(container, want_image, 120)
             if not ok:
-                return 'broker not healthy on the expected image (%s)' % state.get('status')
+                return 'broker not healthy on the expected image (%s)' % state.get('status'), []
             time.sleep(5)
             if health(proxy)['status'] != 'healthy':
-                return 'the proxy is not healthy after the broker restart'
-            worse = regressions(before, statuses(hosts))
-            if worse:
-                time.sleep(8)
-                again = statuses(worse)
-                worse = [h for h in worse if again.get(h, '000') in BAD_STATUS]
-            return 'routes stopped answering: ' + ', '.join(worse[:8]) if worse else None
+                return 'the proxy is not healthy after the broker restart', []
+            return route_sweep(before, sources)
 
+        flapped = []
         try:
             write_atomic(compose, new_text)
             problem = 'compose up failed' if up() else None
-            problem = problem or verify(new_image)
+            if not problem:
+                problem, flapped = verify(new_image)
         except Exception as error:  # whatever broke, put the old broker back
             problem = 'crashed during the swap: %s' % error
         if problem is None and not force_rollback:
             landed = True
-            return {'from': old_ref, 'to': new_ref, 'base': base_ref, 'hostsChecked': len(hosts), 'backup': str(backup)}
+            return landed_detail({'from': old_ref, 'to': new_ref, 'base': base_ref, 'hostsChecked': len(hosts),
+                                  'backup': str(backup)}, flapped, log)
         reason = problem or 'operator test: forced rollback after every check passed'
         log('rolling back: ' + reason)
         write_atomic(compose, old_text)
         if pinned:
             write_policy(policy_before)
-        rollback_problem = ('compose up failed' if up() else None) or verify(old_image)
-        raise RolledBack(reason, rollback_problem, verified=problem is None)
+        rollback_problem = ('compose up failed' if up() else None) or verify(old_image)[0]
+        raise RolledBack(reason, rollback_problem, verified=problem is None,
+                         routes=routes_only(problem, rollback_problem))
     finally:
         if not landed:
             run(['docker', 'image', 'rm', new_ref])
@@ -1685,8 +1744,8 @@ def plan_target(target, state, ledger, now, config, forced_tag=None, fetch=None,
         overlay = (state or {}).get('overlay') or {}
         if overlay.get('ref') != kuma_ref(Path(target['compose']).read_text()):
             raise PatchError('compose names an overlay the state has no record of; rebuild it with `overlay`')
-    if overlay and (state or {}).get('paused'):
-        action, reason, fixes = 'paused', 'paused after a failed attempt; clear it after review', []
+    if overlay and is_paused(state, now):
+        action, reason, fixes = 'paused', paused_reason(state), []
     elif overlay:
         # A plain patch release must not undo a fix the overlay carries, so it
         # is taken only once it has every overlay package too.
@@ -1958,13 +2017,54 @@ def save_state(work, state):
     write_atomic(work / STATE_NAME, json.dumps(state, indent=2, sort_keys=True) + '\n', mode=0o600)
 
 
-def record_attempt(state, name, attempt, keep=10):
+ROUTE_PAUSE_HOURS = 24
+ROUTE_PAUSE_MAX_HOURS = 7 * 24
+
+
+def is_paused(state, now):
+    """A pause holds until `clear`, except one with `pausedUntil` (routes alone failed), which ends by itself."""
+    state = state or {}
+    if not state.get('paused'):
+        return False
+    try:
+        return now < dt.datetime.fromisoformat(state['pausedUntil'])
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
+def paused_reason(state):
+    until = (state or {}).get('pausedUntil')
+    if until:
+        return 'paused after routes stopped answering; tries again after %s, or clear it' % until
+    return 'paused after a failed attempt; clear it after review'
+
+
+def record_attempt(state, name, attempt, keep=10, pause_hours=ROUTE_PAUSE_HOURS):
     target = state.setdefault('targets', {}).setdefault(name, {})
     target['attempts'] = (target.get('attempts') or [])[-(keep - 1):] + [attempt]
     failed = attempt['status'] in ('rolled-back', 'rollback-failed', 'failed', 'canary-failed')
     # An operator test that rolled back as asked is no failure; anything else is.
     if failed and not (attempt.get('test') and attempt['status'] == 'rolled-back' and attempt.get('checksPassed')):
         target['paused'] = True
+        target.pop('pausedUntil', None)
+        # Routed apps choose their own answers, so a failure on routes alone must not
+        # hold security patches of the proxy until someone clears it: it expires, each
+        # repeat waiting twice as long, and the digest lists it the whole time.
+        if attempt.get('routesOnly'):
+            repeats = 0
+            for earlier in reversed(target['attempts']):
+                if not earlier.get('routesOnly') or earlier.get('cleared'):
+                    break
+                repeats += 1
+            hours = min(float(pause_hours) * 2 ** (repeats - 1), ROUTE_PAUSE_MAX_HOURS)
+            try:
+                at = dt.datetime.fromisoformat(attempt['at'])
+            except (KeyError, TypeError, ValueError):
+                at = now_utc()
+            target['pausedUntil'] = iso(at + dt.timedelta(hours=hours))
+            attempt['retryAfter'] = target['pausedUntil']
+    elif attempt['status'] == 'landed' and target.pop('pausedUntil', None):
+        target['paused'] = False  # the retry after an expired route pause landed
     return target
 
 
@@ -1982,6 +2082,8 @@ def attempt_target(target, plan, force_rollback, log):
             attempt.update(status='rollback-failed', error=error.reason, rollbackError=error.rollback_problem)
         else:
             attempt.update(status='rolled-back', error=error.reason, checksPassed=error.verified)
+        if error.routes:
+            attempt['routesOnly'] = True
     except PatchError as error:
         attempt.update(status='canary-failed' if 'canary' in str(error) else 'failed', error=str(error)[:300])
     except Exception as error:  # an unexpected crash still pauses the target
@@ -2024,8 +2126,8 @@ def overlay_mode(args, config, state, work):
         return 1
     target = targets[0]
     record = state.setdefault('targets', {}).setdefault(target['name'], {})
-    if record.get('paused'):
-        print(json.dumps({'ok': False, 'error': 'target is paused; clear it after review'}))
+    if is_paused(record, now_utc()):
+        print(json.dumps({'ok': False, 'error': 'target is ' + paused_reason(record)}))
         return 1
 
     def log(message):
@@ -2045,7 +2147,7 @@ def overlay_mode(args, config, state, work):
             'reason': 'overlay: security upgrade of ' + ', '.join(sorted(overlay['packages']))}
     attempt = attempt_target(target, plan, args.force_rollback, log)
     attempt['overlay'] = overlay
-    record_attempt(state, target['name'], attempt)
+    record_attempt(state, target['name'], attempt, pause_hours=config.get('routePauseHours', ROUTE_PAUSE_HOURS))
     if attempt['status'] == 'landed':
         old = record.get('overlay')
         if old and old['ref'] != overlay['ref']:
@@ -2092,6 +2194,7 @@ def locked(args, work):
             print(json.dumps({'ok': False, 'error': 'no such target in the state file'}))
             return 1
         target['paused'] = False
+        target.pop('pausedUntil', None)
         for attempt in target.get('attempts') or []:
             attempt.setdefault('cleared', iso(now_utc()))
         save_state(work, state)
@@ -2138,7 +2241,7 @@ def locked(args, work):
             def log(message, name=target['name']):
                 print('%s: %s' % (name, message), flush=True)
             attempt = attempt_target(target, plan, args.force_rollback, log)
-            record_attempt(state, target['name'], attempt)
+            record_attempt(state, target['name'], attempt, pause_hours=config.get('routePauseHours', ROUTE_PAUSE_HOURS))
             print(json.dumps({'attempt': attempt}), flush=True)
             if attempt['status'] == 'landed':
                 retire_overlay(record, plan)

@@ -268,7 +268,10 @@ without that label is rebuilt once.
 When: hourly timer. A patch that fixes an update-watch advisory goes at the next
 run. Any other patch waits until it is `minAgeHours` old (24) and the hour is
 inside `window` (03:00-05:00 UTC). A failure pauses that service until
-`service-patches.py clear <target>`. A run that has spent `runMinutes` (30)
+`service-patches.py clear <target>`. One exception: a Traefik or broker swap
+that rolled back only because routed hostnames stopped answering pauses for
+`routePauseHours` (24, twice as long per repeat, at most 7 days) and then tries
+again, because a routed app chooses its own answers. A run that has spent `runMinutes` (30)
 starts no further patch; the remaining targets go in the next hourly run.
 
 How, per target:
@@ -285,8 +288,11 @@ How, per target:
   `traefik:vX.Y.Z@sha256:…` (Docker Hub's digest for that tag). A pinned
   container-policy `imageId` moves with it; the new policy's hash goes to
   `/var/lib/hatchkit-backups/service-patch-policy.json`, the one rewrite
-  `file-integrity.py` accepts for that file. Any host that answered before and
-  fails twice after, or an unhealthy proxy, rolls back compose, pin and image.
+  `file-integrity.py` accepts for that file. An unhealthy proxy rolls back
+  compose, pin and image. So do hosts that answered before and fail twice
+  after, when they belong to more than half of the apps (containers, dynamic
+  files) that answered before. Fewer are recorded on the attempt as `flapped`
+  and the patch stays: one app must not be able to hold the proxy back.
 - Kuma swap: stopped, its volume rsynced to
   `/var/lib/hatchkit-service-patches/<target>/data`, recreated on the new
   `-rootless` tag. Healthy, same counts and its URL answers, or the old compose

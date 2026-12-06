@@ -42,6 +42,14 @@ resource names. Pooled digest posts also carry finding text (package,
 advisory, container name, deadline, command). No application records, logs or
 secrets.
 
+A host's ping key writes rows for that host only (`digest-pool.mjs`). The text
+of a post is the host's choice, so the Worker keeps a "Run:" command only when
+it is one of its own templates (`HOST_COMMANDS`; a template that names a host
+must name the poster), removes control characters, never merges a host's row
+into one it made itself (monitor issues, report sections), and lets no paste
+row open another host's section. A new command in `backups/ops_digest.py`
+needs its template there, or the pooled mail shows the row without a command.
+
 ## Files
 
 Upload as one ES-module Worker, `worker.mjs` as the main module:

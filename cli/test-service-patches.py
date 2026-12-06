@@ -124,12 +124,14 @@ class Compose(unittest.TestCase):
 class FakeProxy:
     """Enough Docker for patch_traefik: compose up recreates, network connect reattaches."""
 
-    def __init__(self, folder, new_routes_fail=False):
+    def __init__(self, folder, new_routes_fail=False, flapping=()):
         self.compose = Path(folder, 'docker-compose.yml')
         self.compose.write_text(PROXY)
         self.networks = {'coolify', 'hatchkit-docker-discovery', 'app-1', 'app-2'}
         self.image = 'sha256:old'
         self.new_routes_fail = new_routes_fail
+        self.flapping = set(flapping)  # hosts whose app answers 200 until the first swap, then 503
+        self.swaps = 0
         self.calls = []
 
     def run(self, args, timeout=120, check=False, input=None, cwd=None):
@@ -137,6 +139,7 @@ class FakeProxy:
         if args[:2] == ['docker', 'compose']:
             self.image = 'sha256:new' if 'v3.7.18' in self.compose.read_text() else 'sha256:old'
             self.networks = {'coolify', 'hatchkit-docker-discovery'}  # the trap: runtime networks are gone
+            self.swaps += 1
         elif args[:3] == ['docker', 'network', 'connect']:
             self.networks.add(args[3])
         return NS(returncode=0, stdout='', stderr='')
@@ -147,11 +150,15 @@ class FakeProxy:
 
     def statuses(self, hosts, fetch=None):
         ok = self.networks >= {'app-1', 'app-2'} and not (self.new_routes_fail and self.image == 'sha256:new')
-        return {h: '200' if ok else '000' for h in hosts}
+        return {h: '503' if self.swaps and h in self.flapping else '200' if ok else '000' for h in hosts}
+
+
+SOURCES = {'a.test': 'container:app-a', 'www.a.test': 'container:app-a', 'b.test': 'container:app-b',
+           'c.test': 'file:c.yml'}
 
 
 class Swap(unittest.TestCase):
-    def swap(self, **fake_options):
+    def swap(self, sources=None, **fake_options):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         fake = FakeProxy(folder.name, **fake_options)
@@ -161,7 +168,8 @@ class Swap(unittest.TestCase):
         target = {'name': 'traefik', 'kind': 'traefik', 'container': 'coolify-proxy', 'compose': str(fake.compose)}
         with patch.object(sp, 'run', fake.run), patch.object(sp, 'inspect', fake.inspect), \
                 patch.object(sp, 'statuses', fake.statuses), patch.object(sp, 'pull', return_value='sha256:new'), \
-                patch.object(sp, 'traefik_canary'), patch.object(sp, 'routed_hosts', return_value=['a.test', 'b.test']), \
+                patch.object(sp, 'traefik_canary'), \
+                patch.object(sp, 'route_sources', return_value=sources or {'a.test': 'container:a', 'b.test': 'container:b'}), \
                 patch.object(sp, 'wait_healthy', lambda name, image, seconds: (fake.image == image, {})), \
                 patch.object(sp, 'SNAPSHOTS', Path(folder.name, 'snap')), patch.object(sp, 'POLICY', policy), \
                 patch.object(sp, 'POLICY_RECORD', Path(folder.name, 'record.json')), patch.object(sp.time, 'sleep'):
@@ -189,6 +197,45 @@ class Swap(unittest.TestCase):
         self.assertEqual(fake.image, 'sha256:old')
         self.assertLessEqual({'app-1', 'app-2'}, fake.networks)
         self.assertEqual(json.loads(policy.read_text())['policies'][0]['expected']['imageId'], 'sha256:old')
+        self.assertTrue(result.routes, 'nothing but routes failed')
+
+    def test_one_app_that_turns_503_after_the_swap_cannot_stop_the_patch(self):
+        # Both hostnames of one app: 200 before, 503 after, as an app that wants to hold the proxy back would.
+        fake, policy, result = self.swap(sources=SOURCES, flapping=('a.test', 'www.a.test'))
+        self.assertNotIsInstance(result, Exception)
+        self.assertEqual(result['flapped'], ['a.test', 'www.a.test'])
+        self.assertEqual(result['hostsChecked'], 4)
+        self.assertEqual(fake.image, 'sha256:new')
+        self.assertEqual(json.loads(policy.read_text())['policies'][0]['expected']['imageId'], 'sha256:new')
+
+    def test_most_apps_failing_is_the_proxy_and_rolls_back(self):
+        fake, policy, result = self.swap(sources=SOURCES, flapping=('a.test', 'b.test'))
+        self.assertIsInstance(result, sp.RolledBack)
+        self.assertIn('routes stopped answering: a.test, b.test', result.reason)
+        self.assertEqual(fake.image, 'sha256:old')
+        # They still fail on the old proxy: recorded, and still a failure on routes alone.
+        self.assertIn('routes stopped answering', result.rollback_problem)
+        self.assertTrue(result.routes)
+
+    def test_the_verdict_counts_apps_not_hostnames(self):
+        before = {'a.test': '200', 'www.a.test': '200', 'x.a.test': '200', 'b.test': '200', 'c.test': '200', 'd.test': '503'}
+        sources = dict(SOURCES, **{'x.a.test': 'container:app-a', 'd.test': 'container:app-d'})
+        self.assertFalse(sp.proxy_at_fault(before, ['a.test', 'www.a.test', 'x.a.test'], sources), 'one app of three')
+        self.assertTrue(sp.proxy_at_fault(before, ['a.test', 'b.test'], sources), 'two apps of three')
+        self.assertFalse(sp.proxy_at_fault({'a.test': '200', 'b.test': '200'}, ['a.test'], sources), 'one of two')
+        self.assertTrue(sp.proxy_at_fault({'a.test': '200'}, ['a.test'], sources), 'the only app: cannot tell, roll back')
+        self.assertTrue(sp.proxy_at_fault(before, ['a.test', 'www.a.test', 'x.a.test'], {}), 'unknown sources count one each')
+
+    def test_sources_group_hostnames_by_container_and_dynamic_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'dynamic').mkdir()
+            Path(folder, 'dynamic', 'c.yml').write_text('rule: Host(`c.test`) || Host(`bad host`)\n')
+            labels = {'app-a': {'traefik.http.routers.x.rule': 'Host(`a.test`) || Host(`www.a.test`)'},
+                      'app-b': {'traefik.http.routers.y.rule': 'Host(`b.test`)', 'other': 'Host(`no.test`)'}}
+            with patch.object(sp, 'run', return_value=NS(stdout='app-b\napp-a\n')), \
+                    patch.object(sp, 'inspect', lambda name: {'Config': {'Labels': labels[name]}}):
+                self.assertEqual(sp.route_sources(folder), SOURCES)
+                self.assertEqual(sp.routed_hosts(folder), ['a.test', 'b.test', 'c.test', 'www.a.test'])
 
 
 PG_OLD = 'postgres:18.6-alpine@sha256:' + 'a' * 64
@@ -917,7 +964,7 @@ class Discovery(unittest.TestCase):
         with patch.object(sp, 'run', fake_run), patch.object(sp, 'inspect', fake_inspect), patch.object(sp, 'pull'), \
                 patch.object(sp, 'file_hash', lambda ref, path: new_hash if ref == new_ref else 'h1'), \
                 patch.object(sp, 'image_id', lambda ref: 'sha256:new' if state['built'] else None), \
-                patch.object(sp, 'command_canary') as canary, patch.object(sp, 'routed_hosts', return_value=['a.test']), \
+                patch.object(sp, 'command_canary') as canary, patch.object(sp, 'route_sources', return_value={'a.test': 'container:a'}), \
                 patch.object(sp, 'statuses', ok), patch.object(sp, 'health', return_value={'status': 'healthy'}), \
                 patch.object(sp, 'wait_healthy', lambda name, image, seconds: (state['image'] == image, {})), \
                 patch.object(sp, 'SNAPSHOTS', Path(folder.name, 'snap')), patch.object(sp, 'POLICY', policy), \
@@ -1148,6 +1195,60 @@ class State(unittest.TestCase):
         for _ in range(15):
             sp.record_attempt(state, 'kuma', {'status': 'landed'})
         self.assertEqual(len(state['targets']['kuma']['attempts']), 10)
+        self.assertTrue(state['targets']['kuma']['paused'], 'landing an operator run does not lift a pause that needs a review')
+
+    def test_a_pause_from_routes_alone_expires_and_waits_twice_as_long_each_time(self):
+        state, hour = {}, dt.timedelta(hours=1)
+        failed = lambda at: {'status': 'rolled-back', 'routesOnly': True, 'at': sp.iso(at)}
+        record = sp.record_attempt(state, 'traefik', failed(NOW))
+        self.assertEqual(record['pausedUntil'], sp.iso(NOW + 24 * hour))
+        self.assertTrue(sp.is_paused(record, NOW + 23 * hour))
+        self.assertFalse(sp.is_paused(record, NOW + 24 * hour))
+        aged = ((3, 7, 18), tag('v3.7.18'))
+        self.assertEqual(sp.decide('traefik', (3, 7, 17), aged, [], record, NOW + hour, CONFIG)[:2],
+                         ('paused', 'paused after routes stopped answering; tries again after %s, or clear it'
+                          % sp.iso(NOW + 24 * hour)))
+        self.assertEqual(sp.decide('traefik', (3, 7, 17), aged, [], record, NOW + 24 * hour, CONFIG)[0], 'patch')
+        # The app does it again: 48 h, then 96 h, never more than 7 days.
+        second = NOW + 24 * hour
+        self.assertEqual(sp.record_attempt(state, 'traefik', failed(second))['pausedUntil'], sp.iso(second + 48 * hour))
+        for _ in range(5):
+            record = sp.record_attempt(state, 'traefik', failed(second))
+        self.assertEqual(record['pausedUntil'], sp.iso(second + 168 * hour))
+        self.assertEqual(sp.record_attempt(state, 'traefik', failed(second), pause_hours=2)['pausedUntil'],
+                         sp.iso(second + 168 * hour))
+        # The retry lands: the pause is over without a clear.
+        record = sp.record_attempt(state, 'traefik', {'status': 'landed'})
+        self.assertEqual((record['paused'], 'pausedUntil' in record), (False, False))
+        self.assertEqual(sp.record_attempt(state, 'traefik', failed(NOW))['pausedUntil'], sp.iso(NOW + 24 * hour),
+                         'a landed patch starts the count again')
+
+    def test_any_other_failure_still_waits_for_a_clear(self):
+        state = {}
+        sp.record_attempt(state, 'traefik', {'status': 'rolled-back', 'routesOnly': True, 'at': sp.iso(NOW)})
+        record = sp.record_attempt(state, 'traefik', {'status': 'rollback-failed', 'at': sp.iso(NOW)})
+        self.assertNotIn('pausedUntil', record)
+        self.assertTrue(sp.is_paused(record, NOW + dt.timedelta(days=365)))
+        self.assertEqual(sp.paused_reason(record), 'paused after a failed attempt; clear it after review')
+        self.assertTrue(sp.is_paused({'paused': True, 'pausedUntil': 'not a time'}, NOW))
+
+    def test_only_a_failure_on_routes_alone_is_marked_for_expiry(self):
+        stopped = sp.ROUTES_STOPPED + 'a.test'
+        self.assertTrue(sp.routes_only(stopped, None))
+        self.assertTrue(sp.routes_only(stopped, stopped))
+        self.assertFalse(sp.routes_only(stopped, 'compose up failed'))
+        self.assertFalse(sp.routes_only('proxy not healthy on the expected image (starting)', None))
+        self.assertFalse(sp.routes_only(None, None), 'a forced operator rollback')
+        target = {'name': 'traefik', 'kind': 'traefik'}
+        plan = {'current': '3.7.17', 'candidate': '3.7.18', 'ref': 'x', 'reason': 'patch release'}
+
+        def rolled(target, ref, force, log):
+            raise sp.RolledBack(stopped, None, routes=True)
+        with patch.dict(sp.PATCHERS, {'traefik': rolled}):
+            attempt = sp.attempt_target(target, plan, False, lambda m: None)
+        self.assertEqual((attempt['status'], attempt['routesOnly']), ('rolled-back', True))
+        record = sp.record_attempt({}, 'traefik', attempt)
+        self.assertEqual(attempt['retryAfter'], record['pausedUntil'])
 
     def test_a_long_run_leaves_further_patches_to_the_next_hour(self):
         later = lambda minutes: NOW + dt.timedelta(minutes=minutes)
