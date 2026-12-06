@@ -9,6 +9,7 @@ Document fields, all optional except title:
   title, host, intro
   sections: {needs, fixed, waiting, unchecked}: lists of items
   item: {what, detail, flags: [...], deadline, command}
+  reports: [{title, lines: [text]}]: titled blocks of plain lines after the sections
   notes: [text], footer: [text], ledger: path
   paste: {instruction, meta: [text], rows: ['## heading' or '- row'], ledger}
 
@@ -118,6 +119,11 @@ def render_text(doc, item_cap, paste_cap):
                 lines.append('   Run: ' + item['command'])
         if len(items) > item_cap:
             lines.append(hidden_line(len(items) - item_cap, doc))
+    for report in doc.get('reports') or []:
+        lines += ['', report['title'], '-' * len(report['title'])]
+        lines += [clip(line, WHAT_LIMIT) for line in report['lines'][:item_cap]]
+        if len(report['lines']) > item_cap:
+            lines.append(str(len(report['lines']) - item_cap) + ' more lines not shown.')
     if doc.get('notes'):
         lines.append('')
         lines += list(doc['notes'])
@@ -203,6 +209,15 @@ def render_html(doc, item_cap, paste_cap):
                        + ';font-size:13px;line-height:20px;padding:12px 0;">'
                        + escape(hidden_line(len(items) - item_cap, doc)) + '</td></tr>')
         out.append('</table></td></tr>')
+    for report in doc.get('reports') or []:
+        out.append('<tr><td class="hk-pr" style="color:' + c['primary'] + ';font-size:14px;line-height:20px;'
+                   'font-weight:600;padding:24px 0 8px;">' + escape(report['title']) + '</td></tr>')
+        shown = [clip(line, WHAT_LIMIT) for line in report['lines'][:item_cap]]
+        if len(report['lines']) > item_cap:
+            shown.append(str(len(report['lines']) - item_cap) + ' more lines not shown.')
+        out.append('<tr><td class="hk-fg hk-bd" style="border-top:1px solid ' + c['border'] + ';color:' + c['fg']
+                   + ';font-size:14px;line-height:22px;padding:12px 0;">' + '<br>'.join(escape(line) for line in shown)
+                   + '</td></tr>')
     for note in doc.get('notes') or []:
         out.append('<tr><td class="hk-mu" style="color:' + c['muted'] + ';font-size:13px;line-height:20px;'
                    'padding-top:12px;">' + escape(note) + '</td></tr>')

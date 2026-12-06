@@ -172,7 +172,13 @@ rotation URL, scopes, and `hatchkit config add <provider>` command.
   containers and no backups: `PING_KEYS` entry `{key,checks:["files"]}`,
   `publisher.json` `"checks":["files"]`, no local mail
   (`file-integrity.py`: `alertPath: monitor`, or `mailError: NoAlertPath`
-  when neither path exists). Production writes; `--dry-run` and ask first. `hatchkit_mail.py` and
+  when neither path exists). `alerts add-report|remove-report <name> --ssh
+  <target> [--group <g>]` gives a job on a host a section of the pooled mail
+  (`security-controller/reports.mjs`, `POST /report/<name>`): key in keychain
+  `security-monitor:report:<name>`, Worker secret, `REPORT_KEYS`, and
+  `/usr/local/bin/hatchkit-publish-report` + `/etc/hatchkit-reports/<name>.json`
+  on the host. `needs` items join Needs you; `info` lines only ride along
+  with the next mail (tests `test-report-sections.mjs`, `test-report-publisher.py`). Production writes; `--dry-run` and ask first. `hatchkit_mail.py` and
   `security-controller/mail-core.mjs` render the same bytes;
   `cli/test-ops-digest.py` pins that, the gating and the size cap.
 - App image fixes come from each repo's own pipeline, never from a host (no

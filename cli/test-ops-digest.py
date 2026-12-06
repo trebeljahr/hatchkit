@@ -519,6 +519,9 @@ class Parity(unittest.TestCase):
          'notes': ['n1', 'n2'],
          'paste': {'instruction': 'i', 'meta': ['Host: h'], 'ledger': '/l', 'rows': ['## heading'] + ['- ' + 'ü' * 200] * 400}},
         {'title': 'Empty'},
+        {'title': 'Weekly review', 'sections': {'needs': [{'what': '[Dependencies] app: update held', 'detail': 'd'}]},
+         'reports': [{'title': 'Dependencies & <more>', 'lines': ['Landed: a, b <i>', 'é' * 500] + ['line'] * 45}],
+         'notes': ['n1']},
     ]
 
     def test_python_and_worker_render_the_same_bytes(self):

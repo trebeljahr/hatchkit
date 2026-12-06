@@ -62,6 +62,10 @@ function renderText(doc,itemCap,pasteCap) {
     });
     if(items.length>itemCap)lines.push(hiddenLine(items.length-itemCap,doc));
   }
+  for(const report of doc.reports||[]) {
+    lines.push('',report.title,'-'.repeat(report.title.length),...report.lines.slice(0,itemCap).map(line=>clip(line,WHAT_LIMIT)));
+    if(report.lines.length>itemCap)lines.push(`${report.lines.length-itemCap} more lines not shown.`);
+  }
   if(doc.notes?.length)lines.push('',...doc.notes);
   if(doc.paste)lines.push('',PASTE_START,pasteText(doc.paste,pasteCap),PASTE_END);
   if(doc.footer?.length)lines.push('',...doc.footer);
@@ -97,6 +101,12 @@ function renderHtml(doc,itemCap,pasteCap) {
     out.push(...items.slice(0,itemCap).map(renderItem));
     if(items.length>itemCap)out.push(`<tr><td class="hk-mu hk-bd" style="border-top:1px solid ${c.border};color:${c.muted};font-size:13px;line-height:20px;padding:12px 0;">${escape(hiddenLine(items.length-itemCap,doc))}</td></tr>`);
     out.push('</table></td></tr>');
+  }
+  for(const report of doc.reports||[]) {
+    out.push(`<tr><td class="hk-pr" style="color:${c.primary};font-size:14px;line-height:20px;font-weight:600;padding:24px 0 8px;">${escape(report.title)}</td></tr>`);
+    const shown=report.lines.slice(0,itemCap).map(line=>clip(line,WHAT_LIMIT));
+    if(report.lines.length>itemCap)shown.push(`${report.lines.length-itemCap} more lines not shown.`);
+    out.push(`<tr><td class="hk-fg hk-bd" style="border-top:1px solid ${c.border};color:${c.fg};font-size:14px;line-height:22px;padding:12px 0;">${shown.map(escape).join('<br>')}</td></tr>`);
   }
   for(const note of doc.notes||[])out.push(`<tr><td class="hk-mu" style="color:${c.muted};font-size:13px;line-height:20px;padding-top:12px;">${escape(note)}</td></tr>`);
   if(doc.paste)out.push(`<tr><td class="hk-pr" style="color:${c.primary};font-size:14px;line-height:20px;font-weight:600;padding:24px 0 4px;">Copy for an LLM</td></tr><tr><td class="hk-mu" style="color:${c.muted};font-size:13px;line-height:20px;padding-bottom:8px;">Select this block and paste it into a chat. It holds no secrets, SMTP details or application records.</td></tr><tr><td class="hk-co hk-fg" style="background:${c.code};color:${c.fg};padding:12px;border-radius:6px;"><pre class="hk-fg" style="margin:0;color:${c.fg};font-family:${MONO};font-size:12px;line-height:18px;white-space:pre-wrap;word-break:break-word;">${escape(pasteText(doc.paste,pasteCap))}</pre></td></tr>`);

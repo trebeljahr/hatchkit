@@ -9,14 +9,18 @@
  *   3. A files-only host gets {"key","checks":["files"]} and the current file check.
  *   4. --dry-run writes nothing anywhere; a Worker that is not the monitor is refused.
  *   5. remove-host takes the host out of PING_KEYS and deletes both key copies.
+ *   6. add-report: keychain, Worker secret, upload with REPORT_KEYS, then the
+ *      host; hosts stay as they were. remove-report takes all of it back.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   addMonitorHost,
+  addMonitorReport,
   deployMonitor,
   type MonitorDeps,
   removeMonitorHost,
+  removeMonitorReport,
   runMonitorHostsCommand,
   WORKER_MODULES,
 } from "./src/alerts/hosts.js";
@@ -106,6 +110,14 @@ function fixture(pingKeys: unknown = { "app-vps": "APP_PING_KEY" }) {
       events.push(`ssh:${payload.action}${payload.dryRun ? ":dry" : ""}`);
       sshCalls.push({ target, command, input: payload });
       if (sshFails) throw new Error(`${target}: the file check is not installed here`);
+      if ("name" in payload)
+        return JSON.stringify(
+          payload.action === "remove"
+            ? { ok: true, applied: !payload.dryRun, removed: ["/etc/hatchkit-reports/x.json"] }
+            : payload.dryRun
+              ? { ok: true, applied: false, wouldWrite: ["/etc/hatchkit-reports/x.json"] }
+              : { ok: true, applied: true, written: ["/etc/hatchkit-reports/x.json"] },
+        );
       if (payload.action === "remove")
         return JSON.stringify(
           payload.dryRun
@@ -139,6 +151,12 @@ function fixture(pingKeys: unknown = { "app-vps": "APP_PING_KEY" }) {
       sshFails = true;
     },
     pingKeys: () => JSON.parse(worker.bindings.find((b) => b.name === "PING_KEYS")?.text as string),
+    reportKeys: () => {
+      const text = worker.bindings.find((b) => b.name === "REPORT_KEYS")?.text as
+        | string
+        | undefined;
+      return text === undefined ? undefined : JSON.parse(text);
+    },
   };
 }
 const plain = (bindings: Binding[]) => bindings.filter((b) => b.type !== "secret_text");
@@ -305,4 +323,80 @@ const plain = (bindings: Binding[]) => bindings.filter((b) => b.type !== "secret
     /Unknown argument/,
   );
 }
-console.log("alerts hosts: deploy, add-host, remove-host, key secrecy and refusals passed.");
+// 6. add-report / remove-report.
+{
+  const f = fixture();
+  const before = f.pingKeys();
+  const dry = await addMonitorReport(
+    { name: "dependencies", ssh: "admin@box-1", group: "jobs", dryRun: true },
+    f.deps,
+  );
+  assert.deepEqual(f.events, ["ssh:install:dry"]);
+  assert.equal(f.sshCalls[0].input.token, "");
+  assert.equal(f.keychain.size, 0);
+  assert(dry.steps.includes("report dependencies: added"));
+  assert(dry.steps.includes("host app-vps: unchanged (every check)"));
+
+  f.events.length = 0;
+  const done = await addMonitorReport(
+    { name: "dependencies", ssh: "admin@box-1", group: "jobs", dryRun: false },
+    f.deps,
+  );
+  const slot = SECRET_KEYS.securityMonitorReportKey("dependencies");
+  assert.equal(slot, "security-monitor:report:dependencies");
+  assert.deepEqual(f.events, [
+    `keychain:${slot}`,
+    "secret:DEPENDENCIES_REPORT_KEY",
+    "upload",
+    "ssh:install",
+  ]);
+  assert.deepEqual(f.reportKeys(), { dependencies: "DEPENDENCIES_REPORT_KEY" });
+  assert.deepEqual(f.pingKeys(), before);
+  assert(f.worker.bindings.some((b) => b.name === "READER_KEY" && b.type === "secret_text"));
+  const call = f.sshCalls[1];
+  assert.equal(call.input.url, "https://monitor.example.com/report/dependencies");
+  assert.equal(call.input.group, "jobs");
+  assert.equal(call.input.token, "K".repeat(43));
+  assert.equal(call.input.publisher, "// security-controller/publish-report.py");
+  assert(!call.command.includes("K".repeat(43)));
+  assert(!JSON.stringify(done).includes("K".repeat(43)));
+  const encoded = call.command.match(/b64decode\("([A-Za-z0-9+/=]+)"\)/)?.[1] ?? "";
+  const compiled = spawnSync(
+    "python3",
+    ["-c", "import sys;compile(sys.stdin.read(),'host','exec')"],
+    { input: Buffer.from(encoded, "base64").toString() },
+  );
+  assert.equal(compiled.status, 0, compiled.stderr?.toString());
+
+  // A later plain deploy and a host change keep the report.
+  await deployMonitor(false, f.deps);
+  await addMonitorHost({ host: "ops-vps", ssh: "root@ops-vps", dryRun: false }, f.deps);
+  assert.deepEqual(f.reportKeys(), { dependencies: "DEPENDENCIES_REPORT_KEY" });
+
+  await assert.rejects(
+    addMonitorReport({ name: "other", ssh: "x", binding: "APP_PING_KEY", dryRun: true }, f.deps),
+    /already belongs to app-vps/,
+  );
+  await assert.rejects(
+    addMonitorReport({ name: "Deps!", ssh: "x", dryRun: true }, f.deps),
+    /report name/,
+  );
+  await assert.rejects(
+    removeMonitorReport({ name: "nope", ssh: "x", dryRun: true }, f.deps),
+    /no report named nope/,
+  );
+
+  f.events.length = 0;
+  await runMonitorHostsCommand("remove-report", ["dependencies", "--ssh", "admin@box-1"], f.deps);
+  assert.deepEqual(f.events, [
+    "ssh:remove",
+    "upload",
+    "delete-secret:DEPENDENCIES_REPORT_KEY",
+    `keychain-delete:${slot}`,
+  ]);
+  assert.equal(f.reportKeys(), undefined, "the variable goes with the last report");
+  assert.deepEqual(f.pingKeys(), { ...before, "ops-vps": "OPS_VPS_PING_KEY" });
+}
+console.log(
+  "alerts hosts: deploy, add-host, remove-host, add-report, remove-report, key secrecy and refusals passed.",
+);

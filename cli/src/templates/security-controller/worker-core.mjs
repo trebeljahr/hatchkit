@@ -3,6 +3,7 @@
 import {renderMail,summaryLine} from './mail-core.mjs';
 import {storageWatch} from './storage-watch.mjs';
 import {DIGEST_LIMIT,poolSweep,sanitizeDigest,openItems,resolveItems} from './digest-pool.mjs';
+import {handleReport} from './reports.mjs';
 // The monitored hosts come from the Worker's PING_KEYS variable: a JSON object
 // from host name to the name of that host's ping-secret binding, for example
 // {"web-1":"WEB_1_PING_KEY","ops-1":"OPS_1_PING_KEY"}. Without it every ping
@@ -193,6 +194,9 @@ export default {
       try {const safe=sanitizeDigest(await readSmall(request,DIGEST_LIMIT),digestHost);await env.STATE.put(`digests/${digestHost}.json`,JSON.stringify(safe));return Response.json({accepted:true});}
       catch {return new Response('Invalid digest',{status:400});}
     }
+    // A job's report section (reports.mjs): its own key, write only.
+    const reported=await handleReport(request,env,bearer,authorized,readSmall);
+    if(reported)return reported;
     if((url.pathname==='/open'&&request.method==='GET')||(url.pathname==='/resolve'&&request.method==='POST')) {
       // Only the operator's machine holds RESOLVER_KEY; READER_KEY may read the open list.
       const resolver=await authorized(bearer,env.RESOLVER_KEY);

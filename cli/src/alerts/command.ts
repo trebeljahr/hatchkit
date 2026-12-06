@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import chalk from "chalk";
 import { getCloudflareProvisioner, getStore } from "../config.js";
 import { getSecret, SECRET_KEYS, setSecret } from "../utils/secrets.js";
-import { MONITOR_HOSTS_USAGE, runMonitorHostsCommand } from "./hosts.js";
+import { MONITOR_HOSTS_COMMANDS, MONITOR_HOSTS_USAGE, runMonitorHostsCommand } from "./hosts.js";
 
 export const ALERTS_USAGE = `Usage:
   hatchkit alerts setup --url <https://monitor> --worker <script name> [--dry-run]
@@ -22,6 +22,9 @@ deploy uploads the monitor Worker's code and keeps its bindings. add-host makes 
 host report to the monitor: ping key, Worker entry, publisher files and timer.
 --checks files is for a hardened host with no containers and no backups: it
 reports only its file-integrity check and holds no mail credentials.
+add-report gives a job on a host its own section of the mail: a key that writes
+only that report, and hatchkit-publish-report on the host (--group: the unix
+group that may read the key).
 
 Unattended sessions read the resolver key only with HATCHKIT_KEYCHAIN_ACCESS=allow.`;
 
@@ -32,6 +35,7 @@ type Open = {
   sections: Record<string, Item[]>;
   weekly: Record<string, Item[]>;
   notes: string[];
+  reports?: { name: string; title: string; receivedAt: string; lines: string[] }[];
 };
 
 export function monitorUrl(): string {
@@ -93,6 +97,11 @@ export function formatOpen(open: Open): string {
     }
   }
   if (!lines.length) lines.push("\n  Nothing open.");
+  for (const report of open.reports ?? []) {
+    if (!report.lines.length) continue;
+    lines.push(chalk.bold(`\n  ${report.title}`) + chalk.dim("  (in the next mail)"));
+    for (const line of report.lines) lines.push(`  ${line}`);
+  }
   const stale = Object.entries(open.received)
     .filter(([, at]) => !at)
     .map(([host]) => host);
@@ -106,7 +115,7 @@ export async function runAlertsCommand(
   fetcher: typeof fetch = fetch,
 ): Promise<void> {
   const [sub, ...rest] = argv;
-  if (["deploy", "add-host", "remove-host"].includes(sub)) {
+  if (MONITOR_HOSTS_COMMANDS.includes(sub)) {
     await runMonitorHostsCommand(sub, rest);
     return;
   }

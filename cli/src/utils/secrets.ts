@@ -144,6 +144,9 @@ export const SECRET_KEYS = {
   /** One host's ping secret for the security monitor Worker, which holds
    *  the same value as a secret binding (`hatchkit alerts add-host`). */
   securityMonitorPingKey: (host: string) => `security-monitor:ping:${host}`,
+  /** One report section's write key for the security monitor Worker
+   *  (`hatchkit alerts add-report`); the job on the host holds the same value. */
+  securityMonitorReportKey: (name: string) => `security-monitor:report:${name}`,
   /** The audit Worker's own SES key: ses:SendEmail from one address to
    *  Rico only. Not hatchkit's SES admin key (`ses:*` above). */
   cloudflareAuditSesAccessKeyId: "cloudflare:audit-ses:access-key-id",

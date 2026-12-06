@@ -1,5 +1,6 @@
-/* `hatchkit alerts deploy|add-host|remove-host`: the monitor Worker's code and
- * the hosts that report to it.
+/* `hatchkit alerts deploy|add-host|remove-host|add-report|remove-report`: the
+ * monitor Worker's code, the hosts that report to it and the report sections
+ * that jobs add to its mail.
  *
  * The independent monitor (cli/src/templates/security-controller) is a Worker
  * plus one publisher per host. A host needs three things to report: a ping
@@ -14,7 +15,12 @@
  *
  * The Worker upload keeps every binding the Worker has. Plain bindings are
  * read back and sent again, with PING_KEYS replaced; secrets are kept with
- * `keep_bindings`, so their values never pass through this machine. */
+ * `keep_bindings`, so their values never pass through this machine.
+ *
+ * A report section (`add-report`, security-controller/reports.mjs) is a named
+ * part of the pooled mail that a job on a host fills: its own key (keychain,
+ * Worker secret, REPORT_KEYS) and `hatchkit-publish-report` on the host. The
+ * key writes that one report and reads nothing. */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -29,6 +35,7 @@ export const WORKER_MODULES = [
   "mail-core.mjs",
   "storage-watch.mjs",
   "digest-pool.mjs",
+  "reports.mjs",
 ];
 const PUBLISHER_FILES = [
   "publish-health.py",
@@ -39,16 +46,20 @@ const API = "https://api.cloudflare.com/client/v4";
 
 export const MONITOR_HOSTS_USAGE = `  hatchkit alerts deploy [--dry-run]
   hatchkit alerts add-host <host> --ssh <target> [--checks files] [--binding <NAME>] [--dry-run]
-  hatchkit alerts remove-host <host> --ssh <target> [--dry-run]`;
+  hatchkit alerts remove-host <host> --ssh <target> [--dry-run]
+  hatchkit alerts add-report <name> --ssh <target> [--group <unix group>] [--binding <NAME>] [--dry-run]
+  hatchkit alerts remove-report <name> --ssh <target> [--dry-run]`;
 
 type Binding = { type: string; name: string; text?: string; [field: string]: unknown };
 type PingEntry = string | { key: string; checks: string[] };
 type PingKeys = Record<string, PingEntry>;
+type ReportKeys = Record<string, string>;
 type WorkerSettings = {
   bindings: Binding[];
   compatibilityDate: string;
   compatibilityFlags: string[];
   pingKeys: PingKeys;
+  reportKeys: ReportKeys;
 };
 
 export interface MonitorDeps {
@@ -176,6 +187,22 @@ function parsePingKeys(text: string | undefined): PingKeys {
   return value as PingKeys;
 }
 
+function parseReportKeys(text: string | undefined): ReportKeys {
+  if (text === undefined || text === "") return {};
+  let value: unknown = null;
+  try {
+    value = JSON.parse(text);
+  } catch {}
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    !Object.values(value).every((binding) => typeof binding === "string")
+  )
+    throw new Error("The Worker's REPORT_KEYS variable is not a JSON object of names to bindings.");
+  return value as ReportKeys;
+}
+
 /** What the deployed Worker is bound to. Refuses a Worker that does not look
  *  like the monitor, so an upload cannot drop bindings it did not read. */
 export async function readWorker(deps: MonitorDeps): Promise<WorkerSettings> {
@@ -204,6 +231,9 @@ export async function readWorker(deps: MonitorDeps): Promise<WorkerSettings> {
     compatibilityDate: settings.compatibility_date,
     compatibilityFlags: settings.compatibility_flags ?? [],
     pingKeys,
+    reportKeys: parseReportKeys(
+      bindings.find((b) => b.type === "plain_text" && b.name === "REPORT_KEYS")?.text,
+    ),
   };
 }
 
@@ -211,15 +241,24 @@ const describeEntry = (entry: PingEntry) =>
   typeof entry === "string" ? "every check" : `${entry.checks.join(", ")} only`;
 const bindingOf = (entry: PingEntry) => (typeof entry === "string" ? entry : entry.key);
 
-async function upload(deps: MonitorDeps, current: WorkerSettings, pingKeys: PingKeys) {
+async function upload(
+  deps: MonitorDeps,
+  current: WorkerSettings,
+  pingKeys: PingKeys,
+  reportKeys: ReportKeys = current.reportKeys,
+) {
   const { worker } = deps.monitor();
   const script = `/workers/scripts/${encodeURIComponent(worker)}`;
   const wanted = JSON.stringify(pingKeys);
+  const wantedReports = JSON.stringify(reportKeys);
   const bindings = current.bindings
-    .filter((b) => b.type !== "secret_text")
+    .filter((b) => b.type !== "secret_text" && b.name !== "REPORT_KEYS")
     .map((b) =>
       b.name === "PING_KEYS" ? { type: "plain_text", name: "PING_KEYS", text: wanted } : b,
     );
+  // The variable exists only while a report does, so a Worker without reports stays as it was.
+  if (Object.keys(reportKeys).length)
+    bindings.push({ type: "plain_text", name: "REPORT_KEYS", text: wantedReports });
   const form = new FormData();
   form.append(
     "metadata",
@@ -248,14 +287,24 @@ async function upload(deps: MonitorDeps, current: WorkerSettings, pingKeys: Ping
   // Read back: the upload must leave every binding in place.
   const after = await readWorker(deps);
   const names = (list: Binding[]) => list.map((b) => `${b.type}:${b.name}`).sort();
-  const lost = names(current.bindings).filter((name) => !names(after.bindings).includes(name));
-  if (lost.length || JSON.stringify(after.pingKeys) !== wanted)
+  const lost = names(current.bindings).filter(
+    (name) => name !== "plain_text:REPORT_KEYS" && !names(after.bindings).includes(name),
+  );
+  if (
+    lost.length ||
+    JSON.stringify(after.pingKeys) !== wanted ||
+    JSON.stringify(after.reportKeys) !== wantedReports
+  )
     throw new Error(
-      `Worker ${worker} was uploaded but its bindings differ from the plan${lost.length ? ` (missing: ${lost.join(", ")})` : " (PING_KEYS)"}. Check it in the Cloudflare dashboard now.`,
+      `Worker ${worker} was uploaded but its bindings differ from the plan${lost.length ? ` (missing: ${lost.join(", ")})` : " (PING_KEYS or REPORT_KEYS)"}. Check it in the Cloudflare dashboard now.`,
     );
 }
 
-function planLines(current: WorkerSettings, next: PingKeys): string[] {
+function planLines(
+  current: WorkerSettings,
+  next: PingKeys,
+  nextReports: ReportKeys = current.reportKeys,
+): string[] {
   const lines = [
     `upload ${WORKER_MODULES.join(", ")} (compatibility date ${current.compatibilityDate} unchanged)`,
     `keep ${current.bindings.length} binding(s): ${current.bindings.map((b) => b.name).join(", ")}`,
@@ -269,6 +318,13 @@ function planLines(current: WorkerSettings, next: PingKeys): string[] {
     else if (!before) lines.push(`host ${host}: added (${describeEntry(after)})`);
     else if (!after) lines.push(`host ${host}: removed`);
     else lines.push(`host ${host}: ${describeEntry(before)} → ${describeEntry(after)}`);
+  }
+  for (const name of new Set([...Object.keys(current.reportKeys), ...Object.keys(nextReports)])) {
+    const before = current.reportKeys[name];
+    const after = nextReports[name];
+    lines.push(
+      `report ${name}: ${before === after ? "unchanged" : !before ? "added" : !after ? "removed" : `${before} → ${after}`}`,
+    );
   }
   return lines;
 }
@@ -469,6 +525,157 @@ export async function removeMonitorHost(
   return { applied: true, host: opts.host, steps, hostRemoved: host.removed };
 }
 
+// Runs as root on the host. Payload on stdin; prints one JSON line.
+const REPORT_HOST_SCRIPT = String.raw`
+import grp,hashlib,json,os,pathlib,sys
+p=json.load(sys.stdin)
+def fail(message):
+ print(json.dumps({'ok':False,'error':message}));sys.exit(1)
+if os.geteuid()!=0:fail('this needs root (sudo -n)')
+tool=pathlib.Path('/usr/local/bin/hatchkit-publish-report');folder=pathlib.Path('/etc/hatchkit-reports');config=folder/(p['name']+'.json')
+if p['action']=='remove':
+ present=[str(config)] if config.exists() else []
+ # The publisher goes with the last report.
+ if tool.exists() and not [f for f in (folder.glob('*.json') if folder.is_dir() else []) if f!=config]:present.append(str(tool))
+ if p['dryRun']:print(json.dumps({'ok':True,'applied':False,'wouldRemove':present}));sys.exit(0)
+ for path in present:pathlib.Path(path).unlink()
+ print(json.dumps({'ok':True,'applied':True,'removed':present}));sys.exit(0)
+gid=0
+if p['group']:
+ try:gid=grp.getgrnam(p['group']).gr_gid
+ except KeyError:fail('this host has no group named '+p['group'])
+files={tool:(p['publisher'],0o755,0),config:(json.dumps({'url':p['url'],'token':p['token']},indent=2)+'\n',0o640 if p['group'] else 0o600,gid)}
+def same(path):
+ content,mode,group=files[path]
+ try:
+  stat=path.stat()
+  return hashlib.sha256(path.read_bytes()).hexdigest()==hashlib.sha256(content.encode()).hexdigest() and stat.st_mode&0o777==mode and stat.st_gid==group and stat.st_uid==0
+ except OSError:return False
+changed=[str(path) for path in files if not same(path)]
+if p['dryRun']:print(json.dumps({'ok':True,'applied':False,'wouldWrite':changed}));sys.exit(0)
+folder.mkdir(mode=0o755,exist_ok=True)
+for path,(content,mode,group) in files.items():
+ if same(path):continue
+ temp=path.with_name('.'+path.name+'.tmp')
+ fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+ with os.fdopen(fd,'w') as handle:handle.write(content)
+ os.chown(temp,0,group);temp.chmod(mode);temp.replace(path)
+print(json.dumps({'ok':True,'applied':True,'written':changed}))
+`;
+
+function reportHostCommand(): string {
+  const encoded = Buffer.from(REPORT_HOST_SCRIPT).toString("base64");
+  return `sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -c 'import base64;exec(base64.b64decode("${encoded}"))'`;
+}
+
+const REPORT = /^[a-z0-9-]{1,40}$/;
+const GROUP = /^[a-z_][a-z0-9_-]{0,31}$/;
+
+export interface AddReportOptions {
+  name: string;
+  ssh: string;
+  /** Unix group that may read the report's key on the host; root only when absent. */
+  group?: string;
+  binding?: string;
+  dryRun: boolean;
+}
+
+/** Give a job on a host its own section of the pooled mail. Order as for a host:
+ *  keychain, Worker secret, Worker upload, then the host. */
+export async function addMonitorReport(opts: AddReportOptions, deps: MonitorDeps = defaultDeps()) {
+  if (!REPORT.test(opts.name)) throw new Error("A report name is a-z, 0-9 and -, up to 40.");
+  if (opts.group && !GROUP.test(opts.group)) throw new Error(`Not a group name: ${opts.group}`);
+  const { url } = deps.monitor();
+  const current = await readWorker(deps);
+  const existing = current.reportKeys[opts.name];
+  const binding =
+    opts.binding ??
+    existing ??
+    `${opts.name.toUpperCase().replace(/-/g, "_")}_REPORT_KEY`.replace(/^(?=[^A-Z])/, "R_");
+  if (!BINDING.test(binding)) throw new Error(`Not a binding name: ${binding}`);
+  const taken =
+    Object.entries(current.reportKeys).find(([name, b]) => name !== opts.name && b === binding) ??
+    Object.entries(current.pingKeys).find(([, entry]) => bindingOf(entry) === binding);
+  if (taken) throw new Error(`Binding ${binding} already belongs to ${taken[0]}.`);
+  const next: ReportKeys = { ...current.reportKeys, [opts.name]: binding };
+  const slot = SECRET_KEYS.securityMonitorReportKey(opts.name);
+  const stored = await deps.getSecret(slot);
+  if (existing && !stored)
+    throw new Error(
+      `Report ${opts.name} already has a key this keychain does not hold (${slot}). Remove it first (hatchkit alerts remove-report) or keep managing it where its key lives.`,
+    );
+  const payload = {
+    action: "install",
+    name: opts.name,
+    url: `${url}/report/${opts.name}`,
+    group: opts.group ?? null,
+    publisher: deps.readTemplate("security-controller", "publish-report.py"),
+  };
+  const steps = [
+    `${stored ? "reuse" : "create"} the report key in the keychain (${slot}) and set it on the Worker as ${binding}`,
+    ...planLines(current, current.pingKeys, next),
+  ];
+  if (opts.dryRun) {
+    const probe = lastJson(
+      await deps.ssh(
+        opts.ssh,
+        reportHostCommand(),
+        JSON.stringify({ ...payload, token: "", dryRun: true }),
+      ),
+    );
+    return { applied: false, report: opts.name, steps, hostWouldWrite: probe.wouldWrite };
+  }
+  const key = stored ?? deps.newKey();
+  if (!stored) await deps.setSecret(slot, key);
+  const script = `/workers/scripts/${encodeURIComponent(deps.monitor().worker)}`;
+  await cf(
+    deps,
+    "PUT",
+    `${script}/secrets`,
+    JSON.stringify({ name: binding, text: key, type: "secret_text" }),
+    "application/json",
+  );
+  await upload(deps, await readWorker(deps), current.pingKeys, next);
+  const result = lastJson(
+    await deps.ssh(
+      opts.ssh,
+      reportHostCommand(),
+      JSON.stringify({ ...payload, token: key, dryRun: false }),
+    ),
+  );
+  return {
+    applied: true,
+    report: opts.name,
+    steps,
+    hostWritten: result.written,
+    undo: `hatchkit alerts remove-report ${opts.name} --ssh ${opts.ssh}`,
+  };
+}
+
+export async function removeMonitorReport(
+  opts: { name: string; ssh: string; dryRun: boolean },
+  deps: MonitorDeps = defaultDeps(),
+) {
+  const current = await readWorker(deps);
+  const binding = current.reportKeys[opts.name];
+  if (!binding) throw new Error(`The monitor has no report named ${opts.name}.`);
+  const next: ReportKeys = { ...current.reportKeys };
+  delete next[opts.name];
+  const steps = [
+    ...planLines(current, current.pingKeys, next),
+    `delete Worker secret ${binding} and the keychain copy`,
+  ];
+  const payload = { action: "remove", name: opts.name, dryRun: opts.dryRun };
+  const host = lastJson(await deps.ssh(opts.ssh, reportHostCommand(), JSON.stringify(payload)));
+  if (opts.dryRun)
+    return { applied: false, report: opts.name, steps, hostWouldRemove: host.wouldRemove };
+  await upload(deps, current, current.pingKeys, next);
+  const script = `/workers/scripts/${encodeURIComponent(deps.monitor().worker)}`;
+  await cf(deps, "DELETE", `${script}/secrets/${encodeURIComponent(binding)}`);
+  await deps.deleteSecret(SECRET_KEYS.securityMonitorReportKey(opts.name));
+  return { applied: true, report: opts.name, steps, hostRemoved: host.removed };
+}
+
 function print(result: Record<string, unknown>, json: boolean, deps: MonitorDeps) {
   if (json) {
     deps.log(JSON.stringify(result, null, 2));
@@ -496,17 +703,26 @@ function print(result: Record<string, unknown>, json: boolean, deps: MonitorDeps
   if (result.undo) deps.log(chalk.dim(`  Undo: ${result.undo}`));
 }
 
-/** `deploy`, `add-host`, `remove-host`; returns false for any other subcommand. */
+export const MONITOR_HOSTS_COMMANDS = [
+  "deploy",
+  "add-host",
+  "remove-host",
+  "add-report",
+  "remove-report",
+];
+
+/** `deploy`, `add-host`, `remove-host`, `add-report`, `remove-report`; returns false for any other subcommand. */
 export async function runMonitorHostsCommand(
   sub: string,
   rest: string[],
   deps: MonitorDeps = defaultDeps(),
 ): Promise<boolean> {
-  if (!["deploy", "add-host", "remove-host"].includes(sub)) return false;
+  if (!MONITOR_HOSTS_COMMANDS.includes(sub)) return false;
   let host: string | undefined;
   let ssh: string | undefined;
   let checks: string[] | undefined;
   let binding: string | undefined;
+  let group: string | undefined;
   let dryRun = false;
   let json = false;
   for (let i = 0; i < rest.length; i++) {
@@ -515,7 +731,9 @@ export async function runMonitorHostsCommand(
     else if (arg === "--json") json = true;
     else if (arg === "--ssh" && rest[i + 1]) ssh = rest[++i];
     else if (arg === "--checks" && rest[i + 1] && sub === "add-host") checks = rest[++i].split(",");
-    else if (arg === "--binding" && rest[i + 1] && sub === "add-host") binding = rest[++i];
+    else if (arg === "--binding" && rest[i + 1] && ["add-host", "add-report"].includes(sub))
+      binding = rest[++i];
+    else if (arg === "--group" && rest[i + 1] && sub === "add-report") group = rest[++i];
     else if (!arg.startsWith("-") && !host && sub !== "deploy") host = arg;
     else throw new Error(`Unknown argument ${arg}.\nUsage:\n${MONITOR_HOSTS_USAGE}`);
   }
@@ -524,6 +742,16 @@ export async function runMonitorHostsCommand(
     return true;
   }
   if (!host || !ssh) throw new Error(`Usage:\n${MONITOR_HOSTS_USAGE}`);
+  if (sub === "add-report" || sub === "remove-report") {
+    print(
+      sub === "add-report"
+        ? await addMonitorReport({ name: host, ssh, group, binding, dryRun }, deps)
+        : await removeMonitorReport({ name: host, ssh, dryRun }, deps),
+      json,
+      deps,
+    );
+    return true;
+  }
   print(
     sub === "add-host"
       ? await addMonitorHost({ host, ssh, checks, binding, dryRun }, deps)

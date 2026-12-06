@@ -141,6 +141,22 @@ hatchkit alerts add-host <host> --ssh <target> --checks files
 
 Run the [file-integrity role](https://github.com/trebeljahr/hatchkit/tree/main/infra/ansible/roles/file_integrity) first; `add-host --checks files` refuses a host without the file check.
 
+### A report section from a job
+
+A job on a host can add its own named part to the pooled mail, for example a daily dependency-update report:
+
+```bash
+hatchkit alerts add-report <name> --ssh <target> --group <unix group> --dry-run
+hatchkit alerts remove-report <name> --ssh <target> --dry-run
+```
+
+- `add-report` creates the report's key in the keychain, sets it on the Worker, adds the name to `REPORT_KEYS`, and installs `/usr/local/bin/hatchkit-publish-report` and `/etc/hatchkit-reports/<name>.json` over SSH. `--group` names the unix group that may read the key; without it only root can.
+- The key writes that one report and reads nothing. It cannot post a host's health or another report.
+- The job runs `hatchkit-publish-report <name>` with JSON on standard input: `{"title": "Dependencies", "needs": [{"what": "…", "detail": "…"}], "info": ["Landed: app-a, app-b"]}`.
+- `needs` is the report's whole open list. Each post replaces the last one, and an empty list clears it. The items appear under Needs you with the title in front, and the mail goes out daily while one is open.
+- `info` lines never cause a mail. They appear under the report's title in the next mail that goes out, at the latest in the weekly review.
+- Report sections need the pooled mail (`POOL_MAIL=1`).
+
 The same Worker can also watch Cloudflare storage. Once a day it reads the size of every R2 bucket, Workers KV namespace and D1 database in one account with a read-only token. It mails when one passes 80 % of its limit or grows more than 1 GB in a day. Setup and limits are in the template's [README](https://github.com/trebeljahr/hatchkit/blob/main/cli/src/templates/security-controller/README.md).
 
 AIDE checks run daily at 04:30 UTC with up to 15 minutes of delay. Establish a trusted baseline first. Never accept the current filesystem automatically after updates. A local root attacker can alter local checks; the independent monitor detects missed or stale reports but cannot prove the host is uncompromised.

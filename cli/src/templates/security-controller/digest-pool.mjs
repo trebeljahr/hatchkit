@@ -15,6 +15,7 @@
 // A resolved item is hidden for RESOLVE_HOLD, long enough for every check to
 // rescan; if a host still reports it after that, it comes back flagged.
 import {renderMail,summaryLine} from './mail-core.mjs';
+import {readReports,clearMailed} from './reports.mjs';
 
 export const DIGEST_LIMIT = 2*1024*1024;
 export const DIGEST_STALE = 3*3600000;
@@ -90,9 +91,9 @@ function monitorCommand(issue) {
   return 'hatchkit doctor --json';
 }
 
-/** Merge the hosts' posts and the monitor's issues into sections of items with stable ids.
- *  -> {sections:{needs,waiting,unchecked,fixed}, weekly:{needs,waiting}, hosts, notes, paste} */
-export async function mergeOpen(digests, monitorIssues, now=Date.now()) {
+/** Merge the hosts' posts, the monitor's issues and the report sections into sections of items with stable ids.
+ *  -> {sections:{needs,waiting,unchecked,fixed}, weekly:{needs,waiting}, hosts, notes, paste, reports} */
+export async function mergeOpen(digests, monitorIssues, now=Date.now(), reports={}) {
   const buckets = {needs: new Map(), waiting: new Map(), unchecked: new Map(), fixed: new Map(),
     weeklyNeeds: new Map(), weeklyWaiting: new Map()};
   const add = (bucket, section, host, item) => {
@@ -116,6 +117,14 @@ export async function mergeOpen(digests, monitorIssues, now=Date.now()) {
   const monitor = monitorItems(monitorIssues);
   for (const item of monitor.needs) add(buckets.needs, 'needs', null, item);
   for (const item of monitor.unchecked) add(buckets.unchecked, 'unchecked', null, item);
+  // Report sections (reports.mjs): open items join "Needs you" under the report's title;
+  // the lines about what happened stay apart and never count as something to act on.
+  const info = [];
+  for (const [name, report] of Object.entries(reports)) {
+    for (const item of report.needs || []) add(buckets.needs, 'needs', null, {...item, what: `[${report.title}] ${item.what}`});
+    const lines = (report.pending || []).flatMap(batch => batch.lines);
+    if (lines.length) info.push({name, title: report.title, lines});
+  }
   const finish = async bucket => Promise.all([...bucket.values()].map(async row => {
     const item = row.item;
     if (row.hosts.length) item.what = `[${row.hosts.join(', ')}] ${item.what}`;
@@ -126,7 +135,7 @@ export async function mergeOpen(digests, monitorIssues, now=Date.now()) {
   return {sections: {needs: await finish(buckets.needs), waiting: await finish(buckets.waiting),
       unchecked: await finish(buckets.unchecked), fixed: await finish(buckets.fixed)},
     weekly: {needs: await finish(buckets.weeklyNeeds), waiting: await finish(buckets.weeklyWaiting)},
-    hosts, notes, paste};
+    hosts, notes, paste, reports: info};
 }
 
 /** Drop items resolved less than RESOLVE_HOLD ago; flag items that outlived their resolve.
@@ -160,8 +169,10 @@ export function digestDocument(open, weekly, now=Date.now()) {
     sections.fixed = open.sections.fixed.map(withId);
   }
   const count = Object.values(sections).reduce((sum, list) => sum + list.length, 0);
+  // Report lines ride along with a mail that goes out anyway; alone they wait for the weekly review.
+  const reports = (open.reports || []).map(({title, lines}) => ({title, lines}));
   if (!weekly && !needs.length && !unchecked.length) return null;
-  if (weekly && !count) return null;
+  if (weekly && !count && !reports.length) return null;
   const doc = {title: weekly ? 'Weekly review' : 'Daily digest', host: open.hosts.join(', ') || 'all hosts',
     notes: weekly ? [...open.notes, 'Scanner matches are not confirmed incidents. Check vendor guidance and real exposure before a rollout, and keep the original deadlines.'] : open.notes,
     sections, footer: FOOTER};
@@ -170,9 +181,10 @@ export function digestDocument(open, weekly, now=Date.now()) {
     instruction: 'Help me fix these Hatchkit findings. Check vendor guidance first, keep every deadline, never suppress a finding, and list each change you make.',
     meta: ['Hosts: '+open.hosts.join(', '), 'Generated: '+new Date(now).toISOString().slice(0,16).replace('T',' ')+' UTC'],
     rows: open.paste, ledger: 'each host\'s /var/lib/hatchkit-backups/update-watch-status.json'};
+  if (reports.length) doc.reports = reports;
   return doc;
 }
-export const digestSubject = doc => `[Hatchkit] ${doc.title}: ${summaryLine(doc)}`;
+export const digestSubject = doc => `[Hatchkit] ${doc.title}: ${summaryLine(doc) || (doc.reports || []).map(r => r.title).join(', ')}`;
 
 export async function readDigests(env, hosts) {
   const out = {};
@@ -204,7 +216,8 @@ export async function poolSweep(env, hosts, monitorIssues, hour, now=Date.now())
   if (!due && !previous.deliveryPending) return previous;
   const digests = await readDigests(env, hosts);
   const resolved = await readJson(env, 'resolved.json') || {};
-  const merged = await mergeOpen(digests, [...monitorIssues, ...digestIssues(digests, now)], now);
+  const reports = await readReports(env);
+  const merged = await mergeOpen(digests, [...monitorIssues, ...digestIssues(digests, now)], now, reports);
   const {open, resolved: kept} = applyResolved(merged, resolved, now);
   await env.STATE.put('resolved.json', JSON.stringify(kept));
   const weekly = due ? due.weekly : !!previous.pendingWeekly;
@@ -218,6 +231,7 @@ export async function poolSweep(env, hosts, monitorIssues, hour, now=Date.now())
     Object.assign(state, {deliveryPending: false, pendingWeekly: false, lastSentAt: iso(now), messageId: sent?.messageId || null,
       lastKind: weekly ? 'weekly' : 'daily'});
     await env.STATE.put('pool.json', JSON.stringify(state));
+    if (doc.reports) await clearMailed(env, reports, now);
   }
   return state;
 }
@@ -226,10 +240,13 @@ async function readJson(env, key) { const v = await env.STATE.get(key); return v
 /** `GET /open`: the merged open items with ids, after resolves. */
 export async function openItems(env, hosts, monitorIssues, now=Date.now()) {
   const digests = await readDigests(env, hosts);
-  const merged = await mergeOpen(digests, [...monitorIssues, ...digestIssues(digests, now)], now);
+  const reports = await readReports(env);
+  const merged = await mergeOpen(digests, [...monitorIssues, ...digestIssues(digests, now)], now, reports);
   const {open} = applyResolved(merged, await readJson(env, 'resolved.json') || {}, now);
   const received = Object.fromEntries(Object.entries(digests).map(([h, d]) => [h, d?.receivedAt || null]));
-  return {checkedAt: iso(now), received, sections: open.sections, weekly: open.weekly, notes: open.notes};
+  return {checkedAt: iso(now), received, sections: open.sections, weekly: open.weekly, notes: open.notes,
+    reports: Object.entries(reports).map(([name, r]) => ({name, title: r.title, receivedAt: r.receivedAt,
+      lines: (r.pending || []).flatMap(batch => batch.lines)}))};
 }
 
 /** `POST /resolve {ids, note?}`: only ids that are open now; unknown ids are refused. */

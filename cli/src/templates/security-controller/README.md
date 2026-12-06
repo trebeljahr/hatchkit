@@ -23,7 +23,18 @@ A Cloudflare Worker outside the VPSs. It does two jobs on a `*/5 * * * *` cron:
    hides items for 26 h, after which an item a host still reports comes back
    flagged. Mac side: `hatchkit alerts setup|open|resolve`.
 
-All three send the same mail document as the hosts' digests (`mail-core.mjs`, a
+4. **Report sections** (`reports.mjs`). A job on a host adds its own named
+   part to the pooled mail: `POST /report/<name>` with that report's key
+   (`REPORT_KEYS`). The post is `{schema: 1, title, generatedAt, needs: [item],
+   info: [line]}`. `needs` is the report's whole open list: each post replaces
+   the last and an empty list clears it. Those items go under Needs you with
+   the title in front, get an ID and repeat daily like every other item.
+   `info` lines never cause a mail: they wait on the Worker and ride along
+   with the next mail under the report's title, at the latest in the weekly
+   review, then they are dropped (also after 14 days unsent). Needs
+   `POOL_MAIL=1`. `GET /open` lists the waiting lines under `reports`.
+
+All of them send the same mail document as the hosts' digests (`mail-core.mjs`, a
 copy of `backups/hatchkit_mail.py`; `cli/test-ops-digest.py` compares them).
 
 Heartbeats carry fixed health metadata only: timestamps, counts, sizes and
@@ -41,17 +52,20 @@ Upload as one ES-module Worker, `worker.mjs` as the main module:
 | `worker-core.mjs` | Pings, VPS sweep, `/status`, `/test` |
 | `storage-watch.mjs` | Cloudflare storage watch |
 | `digest-pool.mjs` | Pooled digest: `/digest`, `/open`, `/resolve`, the daily and weekly mail |
+| `reports.mjs` | Report sections: `/report/<name>` and its storage |
 | `mail-core.mjs` | Mail renderer and raw MIME message |
 
 ## Bindings
 
 | Name | Kind | Notes |
 | --- | --- | --- |
-| `STATE` | R2 bucket | `hosts/<host>.json`, `sweep.json`, `storage.json` |
+| `STATE` | R2 bucket | `hosts/<host>.json`, `sweep.json`, `storage.json`, `reports/<name>.json` |
 | `EMAIL` | send_email | Destination `MAIL_TO` must be a verified Email Routing address |
 | `MAIL_FROM`, `MAIL_TO` | variables | |
 | `PING_KEYS` | variable | JSON, host → ping-secret binding name, e.g. `{"app-vps":"APP_PING_KEY"}`. A host that owes only some checks: `{"box-1":{"key":"BOX_1_PING_KEY","checks":["files"]}}` |
 | `<HOST>_PING_KEY` | secrets | One per host, named in `PING_KEYS` |
+| `REPORT_KEYS` | variable | Optional. JSON, report name → key binding name, e.g. `{"dependencies":"DEPENDENCIES_REPORT_KEY"}`; set by `hatchkit alerts add-report` |
+| `<NAME>_REPORT_KEY` | secrets | One per report, named in `REPORT_KEYS`. Writes that report, reads nothing |
 | `READER_KEY` | secret | Bearer for `GET /status`, `GET /open` and `POST /test` |
 | `POOL_MAIL` | variable | `1`: send the pooled digest instead of the monitor's own mail |
 | `RESOLVER_KEY` | secret | Bearer for `POST /resolve`; set by `hatchkit alerts setup` |
@@ -76,14 +90,25 @@ hatchkit alerts setup --url <https://monitor> --worker <script name>
 hatchkit alerts deploy
 hatchkit alerts add-host <host> --ssh <target> [--checks files]
 hatchkit alerts remove-host <host> --ssh <target>
+hatchkit alerts add-report <name> --ssh <target> [--group <unix group>]
+hatchkit alerts remove-report <name> --ssh <target>
 ```
 
-- `deploy` uploads these five modules. It reads the Worker's bindings and
+- `deploy` uploads these six modules. It reads the Worker's bindings and
   sends the plain ones back unchanged; secrets stay (`keep_bindings`).
 - `add-host` creates the ping key (keychain `security-monitor:ping:<host>`),
   sets it as the secret `<HOST>_PING_KEY`, adds the host to `PING_KEYS`,
   uploads, then installs `publish-health.py`, its units and
   `/etc/hatchkit-security/publisher.json` over SSH and starts the timer.
+- `add-report` creates the report's key (keychain
+  `security-monitor:report:<name>`), sets it as the secret
+  `<NAME>_REPORT_KEY`, adds the name to `REPORT_KEYS`, uploads, then installs
+  `publish-report.py` as `/usr/local/bin/hatchkit-publish-report` and
+  `/etc/hatchkit-reports/<name>.json` (url and key; root only, or readable by
+  `--group`) over SSH. The job then runs
+  `hatchkit-publish-report <name> < report.json` with
+  `{"title", "needs": [{"what", "detail", "command", "deadline", "flags"}], "info": [line]}`.
+  Exit 3 means the report is not set up on that host.
 - `--checks files` is for a host with no containers and no backups. It owes
   only the `files` check (AIDE) and holds no mail credentials. The Worker
   refuses a post that carries fewer checks than `PING_KEYS` lists for that

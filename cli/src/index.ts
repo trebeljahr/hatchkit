@@ -6690,6 +6690,7 @@ function printHelp(topic?: HelpTopic): void {
     audit cloudflare  Report tokens, audit-log entries and resources hatchkit did not create (read-only)
     alerts open|resolve  List the pooled digest's open items; mark one done (see alerts setup)
     alerts deploy|add-host|remove-host  Upload the monitor Worker; make a host report to it
+    alerts add-report|remove-report  Give a job on a host its own section of the alert mail
     infra plan|apply <stack>  Run one of hatchkit's own Terraform stacks (ota-updates) with a minted run token
     email           Set up Cloudflare Email Routing + MX/SPF/DMARC (setup/status)
     keys show <p>   Print the dotenvx private key for a project
