@@ -17,7 +17,13 @@ See the [MCP guide](https://hatchkit.trebeljahr.com/docs/mcp) for a comparison.
 | `hatchkit_status` | `StatusSnapshot` — providers, next step, suggestions |
 | `hatchkit_doctor` | `{ summary, checks[] }` with fix hints and explicit skipped/unverified checks |
 | `hatchkit_explain` | Mental model: concepts, commands, workflows, state |
-| `hatchkit_keys_show` | `{ project, found, key }` when found; `{ project, found: false, error }` when absent; an error when access is blocked |
+| `hatchkit_keys_check` | Where the project's dotenvx private key is stored, whether it is there (`found`, `null` when access is denied), and whether it fits `DOTENV_PUBLIC_KEY_PRODUCTION` and `.env.keys`. Never the key |
+
+No tool returns a secret. A tool result goes to a model and into its
+transcript, so the private key stays in the terminal: `hatchkit keys show
+<project>`. Until 0.3.1 this server had a `hatchkit_keys_show` tool that
+returned the key; a host that still calls it gets the `hatchkit_keys_check`
+answer.
 
 The server is **read-only**. Destructive commands (`create`, `setup`,
 `config add`, `config reset`) are deliberately not exposed — those are
@@ -33,7 +39,7 @@ pnpm --filter @hatchkit/mcp run build
 node mcp/dist/index.js
 ```
 
-Earlier releases published only the CLI. If npm cannot find the operator package, use the source build above. Configure your host with `node` plus the absolute path to `mcp/dist/index.js`. Put `hatchkit` on PATH or set `HATCHKIT_BIN` to the absolute path to `cli/dist/index.js`. The release flow publishes CLI and operator packages together.
+Earlier releases published only the CLI. If npm cannot find the operator package, use the source build above. Configure your host with `node` plus the absolute path to `mcp/dist/index.js`. The server finds `cli/dist/index.js` beside `mcp/` by itself; set `HATCHKIT_BIN` to use another CLI. The release flow publishes CLI and operator packages together.
 
 ## Host configuration
 
@@ -50,7 +56,11 @@ For hosts that use an `mcpServers` JSON object:
 }
 ```
 
-If `hatchkit` is not on the MCP server's PATH, set `HATCHKIT_BIN`:
+The server looks for the CLI in this order: `HATCHKIT_BIN`, the `hatchkit`
+package installed beside `@hatchkit/mcp` (or `cli/dist` in a source checkout),
+then the absolute folders of `PATH`. Relative `PATH` entries such as `.` or
+`node_modules/.bin` are skipped, because a repository can put a file there.
+To name the CLI yourself, set `HATCHKIT_BIN`:
 
 ```json
 {
@@ -66,10 +76,12 @@ If `hatchkit` is not on the MCP server's PATH, set `HATCHKIT_BIN`:
 }
 ```
 
-The bridge starts the CLI without interactive stdin. Native keychain access is
-therefore denied by default, including when launched from a terminal. Status
+The bridge starts the CLI without interactive stdin and with
+`HATCHKIT_KEYCHAIN_ACCESS=deny` unless you set `allow`. Stored credentials are
+therefore denied by default, in the OS keychain and in the opt-in secret file
+(`HATCHKIT_SECRET_STORE=file`), including when launched from a terminal. Status
 and explain remain available; doctor marks blocked credential checks as
-unverified, and keys show reports an access error. A configured provider is not
+unverified, and the key check answers `found: null`. A configured provider is not
 necessarily verified.
 
 If the operator explicitly authorizes this host to read stored credentials,
@@ -77,8 +89,8 @@ they can change its `HATCHKIT_KEYCHAIN_ACCESS` value to `allow` and restart the
 server. This permits native keychain access; it does not bypass OS access
 controls. Do not enable it automatically or retry a denied read. For a single
 credential-dependent diagnosis, the operator can instead run the CLI in an
-interactive terminal. Call `hatchkit_keys_show` only when the user explicitly
-requests that private key.
+interactive terminal. `allow` lets doctor verify credentials; it does not make
+any tool return one.
 
 ## How it works
 

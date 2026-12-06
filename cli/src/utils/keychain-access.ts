@@ -21,6 +21,25 @@ export function assertKeychainAccess(): void {
   }
 }
 
+/** The file store opens no dialog, so a run without a terminal may read
+ *  it: that is what it is for (servers, containers, CI). An explicit
+ *  `HATCHKIT_KEYCHAIN_ACCESS=deny` still means "this process reads no
+ *  stored credential", whichever store holds them. The MCP bridge sets
+ *  it for every command it starts. */
+export function assertSecretFileAccess(): void {
+  const mode = process.env.HATCHKIT_KEYCHAIN_ACCESS;
+  if (mode !== undefined && mode !== "allow" && mode !== "deny") {
+    throw new Error("HATCHKIT_KEYCHAIN_ACCESS must be allow or deny.");
+  }
+  if (mode === "deny") {
+    throw new Error(
+      "Secret file access is disabled for this command (HATCHKIT_KEYCHAIN_ACCESS=deny). " +
+        "Run it in a terminal without that setting, or pass the secret as a " +
+        "HATCHKIT_SECRET_<NAME> environment variable.",
+    );
+  }
+}
+
 /** Serialize access and stop after the first backend failure. A denied
  * request must not turn a parallel provider check into a queue of dialogs. */
 export function createKeychainQueue(checkAccess: () => void = assertKeychainAccess) {
@@ -53,7 +72,7 @@ export function createKeychainQueue(checkAccess: () => void = assertKeychainAcce
 export function isKeychainUnavailable(error: unknown): boolean {
   return (
     error instanceof Error &&
-    (/Keychain (?:read|write|delete) failed|keychain access (?:is disabled|stopped)|fixture store is not loaded/i.test(
+    (/Keychain (?:read|write|delete) failed|keychain access (?:is disabled|stopped)|Secret file access is disabled|fixture store is not loaded/i.test(
       error.message,
     ) ||
       isKeychainUnavailable(error.cause))

@@ -82,6 +82,94 @@ export async function showProjectKey(
   process.stdout.write(`${key}\n`);
 }
 
+/** What `keys check` reports: where the key is, whether it is there and
+ *  whether it fits the project. Never the key, and nothing derived from
+ *  it beyond yes/no. This is what the MCP server returns to a model. */
+export interface ProjectKeyCheck {
+  project: string;
+  /** Where hatchkit keeps the key on this machine. */
+  store: "os-keychain" | "secret-file" | "environment";
+  /** Service and account of the entry (or the variable's name). */
+  location: string;
+  /** null when the store could not be read (access denied, locked). */
+  found: boolean | null;
+  /** Why `found` is null. */
+  storeError?: string;
+  /** `.env.production`'s DOTENV_PUBLIC_KEY_PRODUCTION, when a project
+   *  directory was given or found. */
+  envProduction: { path: string | null; hasPublicKey: boolean };
+  /** Does the stored key derive that public key? null when either side
+   *  is missing. */
+  storedKeyMatchesPublicKey: boolean | null;
+  envKeys: {
+    path: string | null;
+    present: boolean;
+    /** Keys on the DOTENV_PRIVATE_KEY_PRODUCTION line; more than one
+     *  means an unpruned rotation. */
+    entries: number;
+    matchesPublicKey: boolean | null;
+    matchesStoredKey: boolean | null;
+  };
+  /** How a person reads the key itself. */
+  show: string;
+}
+
+export async function checkProjectKey(
+  projectName: string,
+  opts: { projectDir?: string } = {},
+): Promise<ProjectKeyCheck> {
+  const { secretEnvName, secretStoreKind } = await import("../utils/secrets.js");
+  const account = SECRET_KEYS.dotenvxPrivateKey(projectName);
+  const envName = secretEnvName(account);
+  const fromEnv = Boolean(process.env[envName]?.trim());
+  const kind = secretStoreKind();
+  const store = fromEnv ? "environment" : kind === "file" ? "secret-file" : "os-keychain";
+  const location = fromEnv
+    ? envName
+    : kind === "file"
+      ? `secrets file, account "${account}"`
+      : `service "${process.env.HATCHKIT_KEYTAR_SERVICE ?? "hatchkit"}", account "${account}"`;
+
+  let stored: string | null = null;
+  let found: boolean | null = null;
+  let storeError: string | undefined;
+  try {
+    stored = await getSecret(account);
+    found = stored !== null && stored !== "";
+  } catch (err) {
+    // First line only: the message names the account, never a value.
+    storeError = (err instanceof Error ? err.message : String(err)).split("\n")[0];
+  }
+
+  const dir = opts.projectDir ?? process.cwd();
+  const envProductionPath = locateEnvProductionFile(dir) ?? null;
+  const publicKey = envProductionPath ? readPublicKey(envProductionPath) : undefined;
+  const envKeysPath = locateEnvKeysFile(dir) ?? null;
+  const entries = envKeysPath
+    ? (parseEnvKeysEntries(readFileSync(envKeysPath, "utf-8")) ?? [])
+    : [];
+  const current = entries.at(-1);
+
+  return {
+    project: projectName,
+    store,
+    location,
+    found,
+    ...(storeError ? { storeError } : {}),
+    envProduction: { path: envProductionPath, hasPublicKey: Boolean(publicKey) },
+    storedKeyMatchesPublicKey: stored && publicKey ? keypairMatches(stored, publicKey) : null,
+    envKeys: {
+      path: envKeysPath,
+      present: entries.length > 0,
+      entries: entries.length,
+      matchesPublicKey:
+        entries.length > 0 && publicKey ? entries.some((k) => keypairMatches(k, publicKey)) : null,
+      matchesStoredKey: stored && current ? stored === current : null,
+    },
+    show: `hatchkit keys show ${projectName}   (in a terminal; prints the private key)`,
+  };
+}
+
 export interface SetProjectKeyOptions {
   /** Direct key value (highest priority — supplied via `--key=…`). */
   key?: string;

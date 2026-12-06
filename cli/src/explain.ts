@@ -160,6 +160,12 @@ const MODEL: ExplainModel = {
       when: "To hand the key to CI / another machine / manually paste into Coolify.",
     },
     {
+      name: "hatchkit keys check <project>",
+      summary:
+        "Report where the dotenvx private key is stored, whether it is there, and whether it fits the project's public key and .env.keys. Never prints the key.",
+      when: "To diagnose a decrypt failure, or from an agent: this is what the MCP tool `hatchkit_keys_check` runs.",
+    },
+    {
       name: "hatchkit keys push <project>",
       summary:
         "Push the private key to Coolify (default), GitHub Actions (--target gh), or both. --dry-run prints the targets without reading credentials or writing.",

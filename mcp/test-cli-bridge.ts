@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import {
+  childEnv,
   parseHatchkitResult,
   parseJsonOutput,
+  resolveHatchkitBinary,
   runHatchkit,
   scrubCliDiagnostic,
+  withoutKeyMaterial,
 } from "./src/cli-bridge.js";
 
 test("parses JSON after migration notices", () => {
@@ -54,15 +60,73 @@ test("returns structured failure JSON even when the CLI exits nonzero", () => {
     }),
     payload,
   );
-  const requestedKey = { project: "demo", found: true, key: "a".repeat(64) };
-  assert.deepEqual(
-    parseHatchkitResult({
-      stdout: JSON.stringify(requestedKey),
-      stderr: "",
-      code: 0,
-    }),
-    requestedKey,
-  );
+});
+
+test("a key check result never carries key material", () => {
+  // What an older CLI's `keys show --json` printed. The bridge no longer
+  // runs that command; if a binary answers with a key anyway, it is cut.
+  const leaked = {
+    project: "demo",
+    found: true,
+    key: "a".repeat(64),
+    envKeys: { path: "/p/.env.keys", note: `current ${"b".repeat(64)}` },
+  };
+  const safe = JSON.stringify(withoutKeyMaterial(leaked));
+  assert.equal(safe.includes("a".repeat(64)), false);
+  assert.equal(safe.includes("b".repeat(64)), false);
+  assert.match(safe, /"found":true/);
+  assert.match(safe, /\.env\.keys/);
+});
+
+test("the server source runs `keys check`, never `keys show`", () => {
+  const source = readFileSync(new URL("./src/index.ts", import.meta.url), "utf8");
+  assert.match(source, /\["keys", "check", project, "--json"\]/);
+  assert.equal(/\["keys", "show"/.test(source), false);
+  assert.equal(/name: "hatchkit_keys_show"/.test(source), false, "not listed as a tool");
+});
+
+test("stored credentials are denied to CLI children unless the operator allowed them", () => {
+  assert.equal(childEnv({}).HATCHKIT_KEYCHAIN_ACCESS, "deny");
+  assert.equal(childEnv({ HATCHKIT_KEYCHAIN_ACCESS: "deny" }).HATCHKIT_KEYCHAIN_ACCESS, "deny");
+  assert.equal(childEnv({ HATCHKIT_KEYCHAIN_ACCESS: "yes" }).HATCHKIT_KEYCHAIN_ACCESS, "deny");
+  assert.equal(childEnv({ HATCHKIT_KEYCHAIN_ACCESS: "allow" }).HATCHKIT_KEYCHAIN_ACCESS, "allow");
+  assert.equal(childEnv({ HATCHKIT_SECRET_STORE: "file" }).HATCHKIT_KEYCHAIN_ACCESS, "deny");
+});
+
+test("the CLI beside the package wins over PATH; relative PATH entries are skipped", () => {
+  const root = mkdtempSync(join(tmpdir(), "hatchkit-mcp-bin-"));
+  try {
+    // <root>/pkg/node_modules/@hatchkit/mcp/dist and .../node_modules/hatchkit/dist
+    const modules = join(root, "pkg", "node_modules");
+    const moduleDir = join(modules, "@hatchkit", "mcp", "dist");
+    const cliEntry = join(modules, "hatchkit", "dist", "index.js");
+    mkdirSync(moduleDir, { recursive: true });
+    mkdirSync(join(modules, "hatchkit", "dist"), { recursive: true });
+    const planted = join(root, "planted");
+    mkdirSync(planted);
+    writeFileSync(join(planted, "hatchkit"), "#!/bin/sh\n", { mode: 0o755 });
+
+    // Nothing beside the package yet: PATH, absolute folders only.
+    const viaPath = resolveHatchkitBinary({ moduleDir, env: { PATH: planted } });
+    assert.deepEqual(viaPath, { command: join(planted, "hatchkit"), prefix: [], source: "PATH" });
+    for (const PATH of ["", ".", "node_modules/.bin", `.${delimiter}relative/bin`]) {
+      assert.equal(resolveHatchkitBinary({ moduleDir, env: { PATH } }), null, PATH);
+    }
+
+    writeFileSync(cliEntry, "");
+    const beside = resolveHatchkitBinary({ moduleDir, env: { PATH: planted } });
+    assert.equal(beside?.source, "package");
+    assert.equal(beside?.command, process.execPath);
+    assert.equal(realpathSync(beside?.prefix[0] ?? ""), realpathSync(cliEntry));
+
+    // The operator's explicit choice still comes first.
+    assert.deepEqual(
+      resolveHatchkitBinary({ moduleDir, env: { PATH: planted, HATCHKIT_BIN: "/opt/hk" } }),
+      { command: "/opt/hk", prefix: [], source: "HATCHKIT_BIN" },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("preserves the actionable stderr diagnosis when the CLI produces no JSON", async () => {

@@ -22,7 +22,7 @@ current setup.
 
 If `@hatchkit/mcp` is available, prefer the read-only MCP tools:
 `hatchkit_status`, `hatchkit_doctor`, `hatchkit_explain`, and
-`hatchkit_keys_show`.
+`hatchkit_keys_check`.
 
 ## Safe Diagnosis
 
@@ -63,7 +63,7 @@ rotation URL, scopes, and `hatchkit config add <provider>` command.
   works with better-auth; test `test-auth-providers.ts` (fake GitHub,
   clipboard, Trash, deployed app).
 - `hatchkit add <project> [services]`: provision GlitchTip/Plausible/Resend/S3/email.
-- `hatchkit keys show|push|rotate <project>`: manage dotenvx private keys.
+- `hatchkit keys show|check|push|rotate <project>`: manage dotenvx private keys. `check` says where the key is and whether it fits, never the key; `show` prints it and is for the user's terminal.
 - `hatchkit secrets rotate <project>`: rotate one project's provider
   credentials (`r2`, `local-secrets`, `glitchtip`).
   `hatchkit secrets rotate --global ses|listmonk`: rotate a credential shared

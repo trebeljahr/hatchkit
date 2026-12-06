@@ -589,7 +589,7 @@ async function handleKeys(): Promise<void> {
   const sub = args[1];
   const projectName = args[2];
   if (!sub || !projectName) {
-    console.log("Usage: hatchkit keys <show|set|rotate|push> <project-name> [flags]");
+    console.log("Usage: hatchkit keys <show|check|set|rotate|push> <project-name> [flags]");
     process.exit(1);
   }
   const isJson = args.includes("--json");
@@ -611,6 +611,30 @@ async function handleKeys(): Promise<void> {
     case "show":
       await showProjectKey(projectName, { json: isJson });
       break;
+    case "check": {
+      // Where the key is and whether it fits, never the key. This is the
+      // command the MCP server runs.
+      const { checkProjectKey } = await import("./deploy/keys.js");
+      const result = await checkProjectKey(projectName, { projectDir: flagValue("--dir") });
+      if (isJson) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        return;
+      }
+      const yn = (v: boolean | null) =>
+        v === null ? chalk.dim("not checked") : v ? chalk.green("yes") : chalk.red("no");
+      console.log(`  Store:                  ${result.store} (${result.location})`);
+      console.log(
+        `  Stored:                 ${yn(result.found)}${result.storeError ? chalk.dim(`  ${result.storeError}`) : ""}`,
+      );
+      console.log(`  .env.production:        ${result.envProduction.path ?? chalk.dim("not found")}`);
+      console.log(`  Fits its public key:    ${yn(result.storedKeyMatchesPublicKey)}`);
+      console.log(
+        `  .env.keys:              ${result.envKeys.path ?? chalk.dim("not found")}${result.envKeys.entries > 1 ? chalk.yellow(`  (${result.envKeys.entries} keys on the line)`) : ""}`,
+      );
+      console.log(`  .env.keys fits:         ${yn(result.envKeys.matchesPublicKey)}`);
+      console.log(`  .env.keys = stored key: ${yn(result.envKeys.matchesStoredKey)}`);
+      break;
+    }
     case "set": {
       // `--stdin` is explicit. We avoid auto-detecting via
       // `!process.stdin.isTTY` because npm/pnpm wrappers (and CI
@@ -4958,6 +4982,11 @@ function printHelp(topic?: HelpTopic): void {
     keys show <project>     Print DOTENV_PRIVATE_KEY_PRODUCTION from the
                             OS keychain. Useful for piping into pbcopy
                             or pasting into Coolify / CI secret stores.
+    keys check <project>    Say where the key is stored, whether it is
+                            there, and whether it fits the project's
+                            DOTENV_PUBLIC_KEY_PRODUCTION and .env.keys.
+                            Never prints the key. ${chalk.cyan("--dir <project-dir>")},
+                            ${chalk.cyan("--json")}.
     keys set <project>      Upsert the key into the OS keychain. Source
                             (in priority order): ${chalk.cyan("--key=…")}, ${chalk.cyan("--stdin")},
                             or auto-read from ${chalk.cyan("./.env.keys")}'s

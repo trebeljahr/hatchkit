@@ -69,7 +69,8 @@ try {
     {
       HATCHKIT_SECRET_STORE: "file",
       HATCHKIT_SECRETS_FILE: file,
-      HATCHKIT_KEYCHAIN_ACCESS: "deny",
+      // Unset and no terminal: the file store is for exactly that.
+      HATCHKIT_KEYCHAIN_ACCESS: undefined,
     },
     async () => {
       assert.equal(await getSecret("coolify:token"), null);
@@ -92,6 +93,27 @@ try {
       assert.equal(await deleteSecret("coolify:token"), false);
       await clearAllSecrets();
       assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).services, {});
+    },
+  );
+  // An explicit deny covers the file store too: the MCP bridge sets it,
+  // and a model must not reach a stored secret through either backend.
+  await withEnv(
+    {
+      HATCHKIT_SECRET_STORE: "file",
+      HATCHKIT_SECRETS_FILE: file,
+      HATCHKIT_KEYCHAIN_ACCESS: undefined,
+    },
+    async () => {
+      await setSecret("coolify:token", "file-token");
+      process.env.HATCHKIT_KEYCHAIN_ACCESS = "deny";
+      await assert.rejects(getSecret("coolify:token"), /Secret file access is disabled/);
+      await assert.rejects(setSecret("coolify:token", "x"), /Secret file access is disabled/);
+      await assert.rejects(deleteSecret("coolify:token"), /Secret file access is disabled/);
+      process.env.HATCHKIT_KEYCHAIN_ACCESS = "sometimes";
+      await assert.rejects(getSecret("coolify:token"), /must be allow or deny/);
+      Reflect.deleteProperty(process.env, "HATCHKIT_KEYCHAIN_ACCESS");
+      assert.equal(await getSecret("coolify:token"), "file-token");
+      await clearAllSecrets();
     },
   );
   // The file store never wrote to the fixture keychain.

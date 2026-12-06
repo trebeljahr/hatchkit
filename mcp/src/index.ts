@@ -13,14 +13,21 @@
  *
  * Destructive commands (`create`, `setup`, `config add`, `config reset`)
  * are deliberately NOT exposed — those are interactive and state-
- * mutating; the user runs them directly.
+ * mutating; the user runs them directly. No tool returns a secret: a
+ * tool result goes to a model and into its transcript.
  */
 
 import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { parseHatchkitResult, runHatchkit, scrubCliDiagnostic } from "./cli-bridge.js";
+import {
+  parseHatchkitResult,
+  runHatchkit,
+  scrubCliDiagnostic,
+  withoutKeyMaterial,
+} from "./cli-bridge.js";
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -58,15 +65,20 @@ const TOOLS = [
     },
   },
   {
-    name: "hatchkit_keys_show",
+    name: "hatchkit_keys_check",
     description:
-      "Returns the dotenvx private key for a project from the OS keychain. Call only when the user explicitly requests that secret. Native keychain access needs intentional host configuration; the default denies unattended access. Returns `{ project, found: false, error }` if no key is stored, or an error if access is blocked. The key is a live secret.",
+      "Reports where a project's dotenvx private key is stored, whether it is there, and whether it fits the project's DOTENV_PUBLIC_KEY_PRODUCTION and .env.keys. Never returns the key: no tool of this server returns a secret. With stored-credential access denied (the default under MCP) `found` is null and only the file checks are answered. The user reads the key itself with `hatchkit keys show <project>` in their own terminal.",
     inputSchema: {
       type: "object",
       properties: {
         project: {
           type: "string",
           description: "Kebab-case project name (matches the scaffolded directory name).",
+        },
+        dir: {
+          type: "string",
+          description:
+            "Absolute path of the project directory, for the .env.production and .env.keys checks. Optional.",
         },
       },
       required: ["project"],
@@ -106,13 +118,28 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (name === "hatchkit_explain") {
       return jsonToolResponse(parseHatchkitResult(await runHatchkit(["explain", "--json"])));
     }
-    if (name === "hatchkit_keys_show") {
-      const project = (args as { project?: unknown })?.project;
-      if (typeof project !== "string" || !project) {
-        throw new Error("`project` (string) is required");
+    // `hatchkit_keys_show` is the tool's name before 0.4: it returned the
+    // private key to the model. A host that still calls it gets the check.
+    if (name === "hatchkit_keys_check" || name === "hatchkit_keys_show") {
+      const { project, dir } = (args ?? {}) as { project?: unknown; dir?: unknown };
+      if (typeof project !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(project)) {
+        throw new Error("`project` (a project name) is required");
       }
-      const res = await runHatchkit(["keys", "show", project, "--json"]);
-      return jsonToolResponse(parseHatchkitResult(res));
+      if (dir !== undefined && (typeof dir !== "string" || !isAbsolute(dir))) {
+        throw new Error("`dir` must be an absolute path");
+      }
+      const res = await runHatchkit(["keys", "check", project, "--json"], {
+        cwd: typeof dir === "string" ? dir : undefined,
+      });
+      const payload = withoutKeyMaterial(parseHatchkitResult(res));
+      return jsonToolResponse(
+        name === "hatchkit_keys_show"
+          ? {
+              note: "hatchkit_keys_show no longer returns the key. This is hatchkit_keys_check. The user reads the key with `hatchkit keys show <project>` in a terminal.",
+              ...(payload as Record<string, unknown>),
+            }
+          : payload,
+      );
     }
     throw new Error(`Unknown tool: ${name}`);
   } catch (err) {

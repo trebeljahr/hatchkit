@@ -7,7 +7,8 @@
  *   · `os` (default) → the OS credential store (os-keyring.ts): macOS
  *     Keychain, Windows Credential Manager, Linux Secret Service.
  *   · `file` → a 0600 JSON file (file-secret-store.ts), for machines with
- *     no credential store: headless Linux, containers, WSL.
+ *     no credential store: headless Linux, containers, WSL. It needs no
+ *     terminal, but `HATCHKIT_KEYCHAIN_ACCESS=deny` refuses it as well.
  *
  * On top of either backend, `getSecret` first reads an environment
  * variable named after the account (`secretEnvName`): `coolify:token` →
@@ -20,7 +21,7 @@
  *   account = stable slug, e.g. "coolify:token", "s3:hetzner:secret-key"
  */
 
-import { createKeychainQueue } from "./keychain-access.js";
+import { assertSecretFileAccess, createKeychainQueue } from "./keychain-access.js";
 import type { SecretBackend } from "./os-keyring.js";
 
 export type SecretStoreKind = "os" | "file";
@@ -43,10 +44,12 @@ export function secretEnvName(account: string): string {
 
 // Load the native module only after the access guard passes. The test
 // runner redirects the os-keyring import to a fixture store, including in
-// children. The file backend opens no OS dialog, so it skips the guard.
+// children. The file backend opens no OS dialog, so a run without a
+// terminal may use it, but an explicit `deny` holds for it too.
 const keychainQueue = createKeychainQueue();
 async function withKeychain<T>(operation: (store: SecretBackend, os: boolean) => Promise<T>) {
   if (secretStoreKind() === "file") {
+    assertSecretFileAccess();
     return operation((await import("./file-secret-store.js")).default, false);
   }
   return keychainQueue(async () => operation((await import("./os-keyring.js")).default, true));
