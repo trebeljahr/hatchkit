@@ -62,7 +62,7 @@ const MODEL: ExplainModel = {
     {
       name: "Deferred step",
       description:
-        "An optional step the user skipped ('I don't have that credential right now') or that failed with a recoverable provider error. Recorded in .hatchkit.json under `deferred[]` with the exact follow-up command. Does not abort the run or automatically roll back earlier successes. Partial resources can remain; inspect the ledger before retrying or using destroy. Clears itself once the step succeeds. Surfaced by `hatchkit status` and `hatchkit doctor`.",
+        "An optional step the user skipped ('I don't have that credential right now') or that failed with a recoverable provider error. Recorded in .hatchkit.json under `deferred[]`. `status` and `doctor` show a follow-up command only when hatchkit builds it itself from the step's key; `.hatchkit.json` is repository content, so its own command text is shown as quoted data (`recorded`) and is not a command to run. Does not abort the run or automatically roll back earlier successes. Partial resources can remain; inspect the ledger before retrying or using destroy. Clears itself once the step succeeds. Surfaced by `hatchkit status` and `hatchkit doctor`.",
     },
   ],
   commands: [

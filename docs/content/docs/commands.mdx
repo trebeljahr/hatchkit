@@ -416,6 +416,8 @@ Each skip is recorded three ways:
 2. **`.hatchkit.json`** — under `deferred[]`. Labels, reasons, and CLI commands only; never a credential.
 3. **`hatchkit status` and `hatchkit doctor`** — both keep reporting them until they're done. `doctor` shows them as `deferred`, distinct from `fail`, and does **not** exit non-zero for them.
 
+`.hatchkit.json` is a file in the repository, so `status` and `doctor` do not repeat its `command` text. They build the follow-up command from the step's `key`. A step with a key hatchkit does not know shows `command: null` and the recorded text as quoted data under `recorded`: read it before you run any of it.
+
 ```bash
 hatchkit status            # "2 steps deferred" + the command for each
 hatchkit status --json     # `deferredSteps[]` on the StatusSnapshot

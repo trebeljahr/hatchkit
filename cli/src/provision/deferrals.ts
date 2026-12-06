@@ -432,6 +432,185 @@ function deferredStepsEqual(a: readonly DeferredStep[], b: readonly DeferredStep
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
+/*  Reading a recorded step back                                       */
+/* ─────────────────────────────────────────────────────────────────── */
+
+/*
+ * `.hatchkit.json` is a file in the repository, so anyone who can push
+ * to the repo writes `deferred[].command`, `hint[]` and `label`.
+ * `status`, `doctor` and the MCP tools show follow-up commands to an
+ * operator or an agent that runs them. A command shown that way must
+ * therefore never be text from the manifest: it is built here, from the
+ * step's `key` and a few shape-checked values. A step whose key is not
+ * in the table still shows, with its recorded text as quoted data and
+ * no command.
+ */
+
+/** A recorded step as `status` and `doctor` may show it. */
+export interface DeferredStepView {
+  key: string;
+  label: string;
+  kind: DeferralKind;
+  /** Free text from the manifest (often a provider's error message):
+   *  control characters removed, clipped. Data, never a command. */
+  reason: string;
+  deferredAt: string;
+  /** The follow-up command, built by hatchkit. Null when hatchkit has
+   *  no command of its own for this key. */
+  command: string | null;
+  /** Prerequisite commands, built by hatchkit. */
+  hint: string[];
+  /** Only when `command` is null: what the manifest recorded. Text
+   *  from the repository, not checked; never a command to run as is. */
+  recorded?: { command: string; hint: string[] };
+}
+
+const SAFE_PROJECT = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const SAFE_HOST = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const MIGRATE_PHASES = ["prepare", "cutover", "cleanup"];
+const MIGRATE_PROVIDERS = [
+  "files",
+  "dns",
+  "coolify",
+  "ses",
+  "email-routing",
+  "listmonk",
+  "r2",
+  "plausible",
+  "search-console",
+  "stripe",
+  "manual",
+];
+const MIGRATE_COMMAND =
+  /^hatchkit migrate-domain --to (\S+) --from (\S+) --phase ([a-z]+)(?: --only ([a-z-]+))?$/;
+
+/** Manifest text for display: one line, no control or escape
+ *  characters (a terminal would act on them), clipped. */
+export function manifestText(value: unknown, max = 300): string {
+  const text = typeof value === "string" ? value : "";
+  const clean = text
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: removing them is the point
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ")
+    .trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+/** Steps outside the service fan-out whose follow-up is one fixed
+ *  command. A builder that takes no argument runs in the project
+ *  directory and needs no name. */
+const STEP_FOLLOW_UPS: Record<string, { label: string; command: (project: string) => string }> = {
+  stripe: { label: "Stripe (payments)", command: (p) => `hatchkit add ${p} stripe` },
+  "keys-push-coolify": {
+    label: "dotenvx key → Coolify",
+    command: (p) => `hatchkit keys push ${p}`,
+  },
+  "gh-pages": { label: "GitHub Pages", command: () => "hatchkit gh-pages" },
+  "coolify-env": {
+    label: "Production env → Coolify",
+    command: () => "hatchkit sync --deploy",
+  },
+  "project-backups": {
+    label: "Project data backups",
+    command: () => "hatchkit backup plan --json",
+  },
+  "commit-deploy-wiring": { label: "Commit the deploy wiring", command: () => "git status" },
+  "glitchtip-dsn-delivery": {
+    label: "GlitchTip DSN → Coolify / repo variable",
+    command: (p) => `hatchkit add ${p} glitchtip --adopt`,
+  },
+};
+
+/** Turn one recorded step into what may be shown. `project` is the
+ *  manifest's name; a name that is not a plain slug yields no command
+ *  for the steps that need one. */
+export function describeDeferredStep(
+  step: DeferredStep,
+  project: string | undefined,
+): DeferredStepView {
+  const base = {
+    key: manifestText(step.key, 120),
+    kind: (["declined", "failed", "unavailable"] as const).includes(step.kind)
+      ? step.kind
+      : ("failed" as const),
+    reason: manifestText(step.reason),
+    deferredAt: /^\d{4}-\d{2}-\d{2}[T0-9:.Z+-]*$/.test(String(step.deferredAt))
+      ? String(step.deferredAt)
+      : "",
+  };
+  const name = project && SAFE_PROJECT.test(project) ? project : null;
+  const built = (label: string, command: string, hint: string[] = []): DeferredStepView => ({
+    ...base,
+    label,
+    command,
+    hint,
+  });
+
+  if (typeof step.key === "string" && step.key.startsWith("service:")) {
+    const service = step.key.slice("service:".length) as ProvisionService;
+    if (Object.hasOwn(SERVICE_LABELS, service) && name) {
+      return built(
+        SERVICE_LABELS[service],
+        followUpCommandForService(service, name),
+        step.kind === "unavailable" ? [] : [...SERVICE_SETUP_COMMANDS[service]],
+      );
+    }
+  }
+  if (typeof step.key === "string" && Object.hasOwn(STEP_FOLLOW_UPS, step.key)) {
+    const entry = STEP_FOLLOW_UPS[step.key];
+    const needsName = entry.command.length > 0;
+    if (!needsName || name) return built(entry.label, entry.command(name ?? ""));
+  }
+  // A migrate-domain step's retry command carries two domains the key
+  // does not hold. It is read against the one shape hatchkit writes and
+  // put together again from the checked parts; anything else (the
+  // free-form `:follow-up` steps too) stays data.
+  if (typeof step.key === "string" && /^migrate:[a-z0-9:-]+$/.test(step.key)) {
+    const m = MIGRATE_COMMAND.exec(typeof step.command === "string" ? step.command : "");
+    if (
+      m &&
+      SAFE_HOST.test(m[1]) &&
+      SAFE_HOST.test(m[2]) &&
+      MIGRATE_PHASES.includes(m[3]) &&
+      (m[4] === undefined || MIGRATE_PROVIDERS.includes(m[4]))
+    ) {
+      return built(
+        m[4] ? `migrate-domain / ${m[4]} (${m[3]})` : `migrate-domain (${m[3]})`,
+        `hatchkit migrate-domain --to ${m[1]} --from ${m[2]} --phase ${m[3]}${m[4] ? ` --only ${m[4]}` : ""}`,
+      );
+    }
+  }
+  return {
+    ...base,
+    label: manifestText(step.label, 120) || base.key,
+    command: null,
+    hint: [],
+    recorded: {
+      command: manifestText(step.command),
+      hint: (Array.isArray(step.hint) ? step.hint : []).slice(0, 5).map((h) => manifestText(h)),
+    },
+  };
+}
+
+/** The recorded steps of a project, ready to show. */
+export function readDeferredStepViews(projectDir: string | undefined): DeferredStepView[] {
+  if (!projectDir) return [];
+  let project: string | undefined;
+  try {
+    project = readManifestWithMigrationInfo(projectDir)?.manifest.name;
+  } catch {
+    return [];
+  }
+  return readDeferredSteps(projectDir).map((step) => describeDeferredStep(step, project));
+}
+
+/** One line that shows recorded manifest text as data. JSON quoting
+ *  keeps it visibly a string and neutralises backticks-as-markup. */
+export function recordedTextLine(view: DeferredStepView): string | null {
+  if (!view.recorded?.command) return null;
+  return `Recorded in .hatchkit.json (repository text, not checked by hatchkit; read it before you run anything): ${JSON.stringify(view.recorded.command)}`;
+}
+
+/* ─────────────────────────────────────────────────────────────────── */
 /*  Interactive gate                                                   */
 /* ─────────────────────────────────────────────────────────────────── */
 

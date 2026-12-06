@@ -23,7 +23,11 @@ import {
   siteWorkerMap,
 } from "./deploy/routed-worker-site.js";
 import type { Feature } from "./prompts.js";
-import { type DeferredStep, readDeferredSteps } from "./provision/deferrals.js";
+import {
+  type DeferredStepView,
+  readDeferredStepViews,
+  recordedTextLine,
+} from "./provision/deferrals.js";
 import {
   manifestHostnames,
   type ProjectManifest,
@@ -90,7 +94,7 @@ export interface StatusSnapshot {
   /** Optional steps the user skipped during create / adopt / add, each
    *  with the exact command that finishes it. Always an array (empty
    *  outside a project), so `--json` consumers never have to nullcheck. */
-  deferredSteps: DeferredStep[];
+  deferredSteps: DeferredStepView[];
 }
 
 export interface ProjectDeployment {
@@ -283,7 +287,7 @@ export function collectStatus(projectDir: string = process.cwd()): StatusSnapsho
   // Project-local deferrals. Silently empty outside a Hatchkit project
   // so `hatchkit status` from $HOME keeps reporting global state only.
   let project: StatusSnapshot["project"] = null;
-  let deferredSteps: DeferredStep[] = [];
+  let deferredSteps: DeferredStepView[] = [];
   try {
     const manifest = readManifestWithMigrationInfo(projectDir)?.manifest;
     if (manifest) {
@@ -299,7 +303,7 @@ export function collectStatus(projectDir: string = process.cwd()): StatusSnapsho
         ...(manifest.backups ? { backups: manifest.backups } : {}),
         deployment: describeDeployment(manifest, projectDir),
       };
-      deferredSteps = readDeferredSteps(projectDir);
+      deferredSteps = readDeferredStepViews(projectDir);
     }
   } catch {
     // A malformed manifest is doctor's problem, not status'.
@@ -392,7 +396,7 @@ export async function verifyProviderCredentials(
 
 function computeNextStep(
   providers: ProviderSnapshot[],
-  deferredSteps: readonly DeferredStep[] = [],
+  deferredSteps: readonly DeferredStepView[] = [],
 ): string {
   const required = ["github", "coolify", "hetzner", "dns"];
   const firstMissing = providers.find((p) => required.includes(p.key) && !p.configured);
@@ -404,21 +408,28 @@ function computeNextStep(
   const first = deferredSteps[0];
   if (first) {
     const n = deferredSteps.length;
-    return `${n} step${n === 1 ? "" : "s"} deferred — finish the first with \`${first.command}\`.`;
+    const head = `${n} step${n === 1 ? "" : "s"} deferred`;
+    const runnable = deferredSteps.find((step) => step.command);
+    return runnable
+      ? `${head} — finish ${runnable === first ? "the first" : runnable.label} with \`${runnable.command}\`.`
+      : `${head} — hatchkit has no follow-up command for ${n === 1 ? "it" : "them"}; \`hatchkit doctor\` in the project lists what was recorded.`;
   }
   return "You're set up. Try `hatchkit create` to scaffold a new project.";
 }
 
 function computeSuggestions(
   providers: ProviderSnapshot[],
-  deferredSteps: readonly DeferredStep[] = [],
+  deferredSteps: readonly DeferredStepView[] = [],
 ): Array<{ command: string; why: string }> {
   const out: Array<{ command: string; why: string }> = [];
   const has = (k: string) => providers.find((p) => p.key === k)?.configured;
 
   // Deferred follow-ups first — they're the concrete unfinished work.
   for (const step of deferredSteps) {
-    out.push({ command: step.command, why: `deferred: ${step.label} — ${step.reason}` });
+    // Only commands hatchkit built: a suggestion is something an agent runs.
+    if (step.command) {
+      out.push({ command: step.command, why: `deferred: ${step.label} — ${step.reason}` });
+    }
   }
 
   if (!has("github") || !has("coolify") || !has("hetzner") || !has("dns")) {
@@ -538,7 +549,11 @@ export function renderStatusHuman(s: StatusSnapshot): string {
     );
     for (const step of s.deferredSteps) {
       lines.push(`    ${chalk.yellow("»")} ${step.label} ${chalk.dim(`— ${step.reason}`)}`);
-      lines.push(`      ${chalk.dim("→")} ${chalk.cyan(step.command)}`);
+      if (step.command) {
+        lines.push(`      ${chalk.dim("→")} ${chalk.cyan(step.command)}`);
+      } else {
+        lines.push(`      ${chalk.dim(recordedTextLine(step) ?? "no follow-up command")}`);
+      }
     }
     lines.push("");
   }

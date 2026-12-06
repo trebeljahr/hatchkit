@@ -32,7 +32,7 @@ import {
   validateS3KeyPair,
 } from "./config.js";
 import { appSlugFromHtmlUrl, listUserInstallations } from "./deploy/github-app-access.js";
-import { readDeferredSteps } from "./provision/deferrals.js";
+import { readDeferredStepViews, recordedTextLine } from "./provision/deferrals.js";
 import { dsnHostMismatch, SENTRY_DSN_KEY } from "./provision/glitchtip.js";
 import type {
   SesFeedbackAws,
@@ -2665,18 +2665,29 @@ export async function checkProjectProdEnvState(projectDir: string): Promise<Chec
  * deferred, so `hatchkit doctor` from $HOME stays clean.
  */
 export function checkProjectDeferredSteps(projectDir: string): CheckResult[] {
-  let steps: ReturnType<typeof readDeferredSteps>;
+  let steps: ReturnType<typeof readDeferredStepViews>;
   try {
-    steps = readDeferredSteps(projectDir);
+    steps = readDeferredStepViews(projectDir);
   } catch {
     return [];
   }
-  return steps.map((step) => ({
-    name: `Deferred: ${step.label}`,
-    status: "deferred" as const,
-    detail: `${step.reason} (deferred ${step.deferredAt.slice(0, 10)})`,
-    hint: [`Finish it: ${step.command}`, ...(step.hint ?? []).map((h) => `Prerequisite: ${h}`)],
-  }));
+  // `.hatchkit.json` is repository content. A hint is read as "the
+  // command to run", so every command here is one hatchkit built from
+  // the step's key (provision/deferrals.ts), never the manifest's text.
+  return steps.map((step) => {
+    const recorded = recordedTextLine(step);
+    return {
+      name: `Deferred: ${step.label}`,
+      status: "deferred" as const,
+      detail: `${step.reason} (deferred ${step.deferredAt.slice(0, 10)})`,
+      hint: step.command
+        ? [`Finish it: ${step.command}`, ...step.hint.map((h) => `Prerequisite: ${h}`)]
+        : [
+            "hatchkit has no follow-up command of its own for this step.",
+            ...(recorded ? [recorded] : []),
+          ],
+    };
+  });
 }
 
 /**
