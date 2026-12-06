@@ -26,7 +26,7 @@ const tailnet = async (peer: string) => {
 assert.deepEqual(
   await resolveTraefikAddress({
     serverUuid: "srv",
-    publicV4: "46.225.212.114",
+    publicV4: "203.0.113.10",
     backupHosts,
     tailnetIpv4: tailnet,
   }),
@@ -43,7 +43,7 @@ assert.deepEqual(asked, ["app-vps"], "the host on this server, its target withou
 asked.length = 0;
 const overridden = await resolveTraefikAddress({
   serverUuid: "srv",
-  publicV4: "46.225.212.114",
+  publicV4: "203.0.113.10",
   override: " 10.0.0.5 ",
   backupHosts,
   tailnetIpv4: tailnet,
@@ -58,7 +58,7 @@ for (const override of ["app-vps.tail5ecaf2.ts.net", "fd7a:115c:a1e0::1"]) {
 for (const override of ["http://10.0.0.5", "10.0.0.5:80", "a b"]) {
   const r = await resolveTraefikAddress({
     serverUuid: "srv",
-    publicV4: "46.225.212.114",
+    publicV4: "203.0.113.10",
     override,
   });
   assert.equal(r.ok, false, `an unusable override refuses, never falls back: ${override}`);
@@ -71,38 +71,38 @@ assert.equal(
   publicOnly(
     await resolveTraefikAddress({
       serverUuid: "other",
-      publicV4: "46.225.212.114",
+      publicV4: "203.0.113.10",
       backupHosts,
       tailnetIpv4: tailnet,
     }),
   ),
-  "46.225.212.114",
+  "203.0.113.10",
 );
 assert.deepEqual(asked, [], "no backup host on this server: nothing is asked");
 assert.equal(
-  publicOnly(await resolveTraefikAddress({ serverUuid: "srv", publicV4: "46.225.212.114" })),
-  "46.225.212.114",
+  publicOnly(await resolveTraefikAddress({ serverUuid: "srv", publicV4: "203.0.113.10" })),
+  "203.0.113.10",
 );
 const lookupFails = await resolveTraefikAddress({
   serverUuid: "srv",
-  publicV4: "46.225.212.114",
+  publicV4: "203.0.113.10",
   backupHosts,
   tailnetIpv4: async () => {
     throw new Error("Tailscale is stopped.");
   },
 });
-assert.equal(publicOnly(lookupFails), "46.225.212.114");
+assert.equal(publicOnly(lookupFails), "203.0.113.10");
 assert.match(lookupFails.ok ? lookupFails.detail : "", /tailscale ip -4 app-vps failed/);
 assert.equal(
   publicOnly(
     await resolveTraefikAddress({
       serverUuid: "srv",
-      publicV4: "46.225.212.114",
+      publicV4: "203.0.113.10",
       backupHosts,
       tailnetIpv4: async () => "192.168.1.4",
     }),
   ),
-  "46.225.212.114",
+  "203.0.113.10",
   "an address outside 100.64.0.0/10 is not a tailnet address",
 );
 assert.equal((await resolveTraefikAddress({ serverUuid: "srv" })).ok, false);
@@ -118,10 +118,10 @@ getStore().set("providers.backups", {
   autoRegister: false,
 });
 process.env[TRAEFIK_ADDRESS_ENV] = "10.0.0.9";
-const fromEnv = await traefikAddressFor("srv", "46.225.212.114");
+const fromEnv = await traefikAddressFor("srv", "203.0.113.10");
 assert.equal(fromEnv.ok && `${fromEnv.source} ${fromEnv.address}`, "override 10.0.0.9");
 delete process.env[TRAEFIK_ADDRESS_ENV];
-const otherServer = await traefikAddressFor("other", "46.225.212.114");
+const otherServer = await traefikAddressFor("other", "203.0.113.10");
 assert.equal(otherServer.ok && otherServer.source, "public");
 
 // --dry-run asks Traefik at the resolved address, by the public hostname.
@@ -146,7 +146,7 @@ const api = {
 const probes: string[] = [];
 const deps = {
   async discoverPublicIps() {
-    return { v4: "46.225.212.114" };
+    return { v4: "203.0.113.10" };
   },
   async traefikAddressFor(): Promise<TraefikAddress> {
     return { ok: true, address: "100.64.0.30", source: "tailnet", detail: "tailnet" };

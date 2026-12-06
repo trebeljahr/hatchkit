@@ -4,7 +4,7 @@
   "trusted_branch": "main",
   "projects": {
     "portfolio": {
-      "repository": "trebeljahr/portfolio.trebeljahr.com",
+      "repository": "example-owner/portfolio.example.com",
       "repository_id": 0,
       "branch": "main",
       "workflow": ".github/workflows/build-static.yml",
