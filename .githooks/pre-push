@@ -15,6 +15,8 @@
 # refuses a push that adds infra/maintenance/, or whose added lines hold
 # a fixed string from the denylist file. That file lives outside the
 # repo, so the repo never names what it guards against.
+# A missing denylist does not stop the push (other contributors have
+# none), but the hook says so every time: see the warning below.
 #
 # Wired up by the root `prepare` script:
 #   git config core.hooksPath .githooks
@@ -39,6 +41,22 @@ if [ -r "$denylist" ]; then
   trap 'rm -f "$patterns"' EXIT
   # One fixed string per line; blank lines and # comments are ignored.
   grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$denylist" >"$patterns" || :
+else
+  # No denylist is the normal case for a contributor, so this is no
+  # refusal. It is loud because the other case is an operator whose file
+  # was moved, renamed or lost with a new machine: the check they rely
+  # on would be off without a word.
+  cat >&2 <<MSG
+
+pre-push: WARNING: no operator-data denylist at
+  $denylist
+  The added lines of this push are NOT checked for host names, addresses
+  or resource ids. Only the infra/maintenance/ check runs.
+  If you operate hosts with hatchkit: put one fixed string per line in that
+  file (or point HATCHKIT_FLEET_DENYLIST at yours) and push again.
+  If you do not: create the file empty to silence this warning.
+
+MSG
 fi
 
 refused=0

@@ -68,7 +68,10 @@ rotation URL, scopes, and `hatchkit config add <provider>` command.
   credentials (`r2`, `local-secrets`, `glitchtip`).
   `hatchkit secrets rotate --global ses|listmonk`: rotate a credential shared
   across projects and update every local project, Coolify app and ListMonk
-  setting that holds it. Both refuse while the dotenvx key is in git history
+  setting that holds it; `ses` also rewrites the alert-mail login on each
+  backup host (`/etc/hatchkit-backups/alert-smtp.json`, over the backup
+  commands' SSH path; `--dry-run` reads it), and a host it cannot reach holds
+  the old key until `--resume`. Both refuse while the dotenvx key is in git history
   (`keys rotate` first). Start with `--dry-run`; never pushes.
 - `hatchkit secrets isolate <project> | --all [--app <uuid>[:client|:server]] [--dry-run] [--rotate]`: take
   hatchkit's Coolify token out of a project — per-app signed deploy webhooks,

@@ -50,8 +50,16 @@
  *
  * Run: pnpm test:secrets-global
  */
-import { execSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -78,6 +86,7 @@ const {
   LISTMONK_TOKEN_SHAPE,
 } = await import("./src/secrets/global/prompt.js");
 const { checkSmtpAuth } = await import("./src/secrets/global/smtp-auth.js");
+const { alertSmtpHostScript } = await import("./src/secrets/global/backup-hosts.js");
 const { clearRollback, loadRollback, saveRollback } = await import(
   "./src/secrets/rollback-store.js"
 );
@@ -105,6 +114,20 @@ function report(label: string, checks: [string, boolean][]): boolean {
 }
 
 const REGION = "eu-west-1";
+/** Backup hosts as the SES rotation sees them. Empty by default, so the
+ *  blocks that predate this consumer are unchanged; H1/H2 fill it. Each
+ *  host's alert-smtp.json is a file in `dir`. */
+const BACKUP_HOST = {
+  transport: "tailscale" as const,
+  target: "root@ops-vps",
+  serverUuid: "srv-1",
+};
+const backupWorld = {
+  hosts: [] as string[],
+  down: new Set<string>(),
+  calls: [] as string[],
+  dir: mkdtempSync(join(tmpdir(), "secrets-global-backup-hosts-")),
+};
 const OLD_KEY = "AKIAOLDOLDOLDOLD0001";
 const OLD_SECRET = "old-iam-secret-OLDOLDOLDOLDOLDOLDOLDOLD";
 const NEW_KEY = "AKIANEWNEWNEWNEWN002";
@@ -455,6 +478,26 @@ __setSesRotationDepsForTesting({
       : { ok: false, phase: "auth", code: 535, detail: "server answered 535" };
   },
   timing: { attempts: 2, delayMs: 5 },
+  backupHosts: {
+    hosts: () => backupWorld.hosts.map((name) => ({ ...BACKUP_HOST, name })),
+    exec: async (host, command, input) => {
+      backupWorld.calls.push(host.name);
+      // The command must be the real script, wrapped the way the backup
+      // commands send one; here it runs on a temp file instead of /etc.
+      const b64 = /b64decode\("([A-Za-z0-9+/=]+)"\)/.exec(command)?.[1] ?? "";
+      if (Buffer.from(b64, "base64").toString() !== alertSmtpHostScript()) {
+        throw new Error("unexpected host command");
+      }
+      if (backupWorld.down.has(host.name)) throw new Error("host did not answer");
+      const run = spawnSync(
+        "python3",
+        ["-c", alertSmtpHostScript(join(backupWorld.dir, `${host.name}.json`))],
+        { input, encoding: "utf8" },
+      );
+      if (run.status !== 0) throw new Error(`host script failed: ${run.stderr}`);
+      return run.stdout;
+    },
+  },
 });
 
 // ─── Local projects ─────────────────────────────────────────────────
@@ -832,6 +875,141 @@ const byName = (audit: { consumers: Array<{ name: string }> }, name: string) =>
     ["old key deleted on resume", iam.keys.map((k) => k.id).join(",") === NEW_KEY],
   ]);
   rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// H — backup hosts' alert mail (/etc/hatchkit-backups/alert-smtp.json)
+// ---------------------------------------------------------------------------
+{
+  const smtpFile = (host: string) => join(backupWorld.dir, `${host}.json`);
+  const readSmtp = (host: string) => JSON.parse(readFileSync(smtpFile(host), "utf8"));
+  const seed = () => {
+    backupWorld.hosts = ["ops-vps", "other-vps", "bare-vps", "down-vps"];
+    backupWorld.down = new Set(["down-vps"]);
+    backupWorld.calls = [];
+    const relay = { host: `email-smtp.${REGION}.amazonaws.com`, port: 587, tls: "starttls" };
+    writeFileSync(
+      smtpFile("ops-vps"),
+      JSON.stringify({ ...relay, username: OLD_KEY, password: OLD_PW }),
+      { mode: 0o644 },
+    );
+    // Another account's login: not this credential, must stay.
+    writeFileSync(
+      smtpFile("other-vps"),
+      JSON.stringify({ ...relay, username: "AKIAOTHERACCOUNT0009", password: "other-password" }),
+    );
+    rmSync(smtpFile("bare-vps"), { force: true }); // alert mail never set up
+  };
+
+  // H1: the plan names each host and writes nothing.
+  resetIam();
+  resetWorld({ lmUsersManage: false });
+  await resetKeychain();
+  seed();
+  let built = buildRoot();
+  const before = readFileSync(smtpFile("ops-vps"), "utf8");
+  const dry = await captureStdout(() =>
+    runGlobalRotate({ ...base, credential: "ses", projectRoots: [built.root], dryRun: true }),
+  );
+  results.h1 = report("H1: SES dry run lists the backup hosts", [
+    [
+      "host on the old key planned",
+      byName(dry.value, "backup host ops-vps alert mail")?.status === "planned",
+    ],
+    [
+      "host on another account unchanged",
+      byName(dry.value, "backup host other-vps alert mail")?.status === "unchanged",
+    ],
+    [
+      "host without alert mail unchanged",
+      /not set up/.test(byName(dry.value, "backup host bare-vps alert mail")?.reason ?? ""),
+    ],
+    [
+      "unreachable host named, with the consequence",
+      byName(dry.value, "backup host down-vps alert mail")?.status === "skipped" &&
+        /holds the old key/.test(byName(dry.value, "backup host down-vps alert mail")?.reason ?? ""),
+    ],
+    ["nothing written", readFileSync(smtpFile("ops-vps"), "utf8") === before],
+    ["no secret in the output", !dry.out.includes(OLD_PW) && !dry.out.includes(NEW_PW)],
+  ]);
+  rmSync(built.root, { recursive: true, force: true });
+
+  // H2: live. The reachable host gets the new login; the unreachable one
+  // is a failed consumer, so the old key is held (its mail still needs it).
+  resetIam();
+  resetWorld({ lmUsersManage: false });
+  await resetKeychain();
+  seed();
+  built = buildRoot();
+  const live = await captureStdout(() =>
+    runGlobalRotate({
+      ...base,
+      credential: "ses",
+      projectRoots: [built.root],
+      pushTargets: ["coolify"],
+      exclude: ["leaked"],
+    }),
+  );
+  const ops = readSmtp("ops-vps");
+  results.h2 = report("H2: SES live rotation updates the backup hosts", [
+    [
+      "reachable host holds the new login",
+      ops.username === NEW_KEY && ops.password === NEW_PW,
+    ],
+    ["relay host, port and TLS mode kept", ops.port === 587 && ops.tls === "starttls"],
+    ["file is 0600 afterwards", (statSync(smtpFile("ops-vps")).mode & 0o777) === 0o600],
+    [
+      "audit says updated",
+      byName(live.value, "backup host ops-vps alert mail")?.status === "updated",
+    ],
+    [
+      "other account's login untouched",
+      readSmtp("other-vps").username === "AKIAOTHERACCOUNT0009" &&
+        byName(live.value, "backup host other-vps alert mail")?.status === "unchanged",
+    ],
+    ["no file made on the host without alert mail", !existsSync(smtpFile("bare-vps"))],
+    [
+      "unreachable host failed",
+      byName(live.value, "backup host down-vps alert mail")?.status === "failed",
+    ],
+    [
+      "old key held, not revoked",
+      live.value.outcome === "partial" &&
+        live.value.oldRevoked !== true &&
+        !events.includes(`iam:delete ${OLD_KEY}`),
+    ],
+    ["no secret in the output", !live.out.includes(OLD_PW) && !live.out.includes(NEW_PW)],
+  ]);
+
+  // H3: the host answers again; --resume finishes it and revokes.
+  backupWorld.down = new Set();
+  writeFileSync(
+    smtpFile("down-vps"),
+    JSON.stringify({ host: "h", port: 587, tls: "starttls", username: OLD_KEY, password: OLD_PW }),
+  );
+  const resumed = await captureStdout(() =>
+    runGlobalRotate({
+      ...base,
+      credential: "ses",
+      projectRoots: [built.root],
+      pushTargets: ["coolify"],
+      exclude: ["leaked"],
+      resume: true,
+    }),
+  );
+  results.h3 = report("H3: --resume updates the host that was down, then revokes", [
+    ["late host holds the new login", readSmtp("down-vps").username === NEW_KEY],
+    [
+      "first host reported as already on the new key",
+      /already on the new key/.test(
+        byName(resumed.value, "backup host ops-vps alert mail")?.reason ?? "",
+      ),
+    ],
+    ["outcome done, old key revoked", resumed.value.outcome === "done" && resumed.value.oldRevoked === true],
+  ]);
+  rmSync(built.root, { recursive: true, force: true });
+  backupWorld.hosts = [];
+  backupWorld.down = new Set();
 }
 
 // ---------------------------------------------------------------------------
@@ -1774,6 +1952,7 @@ __setPromptsForTesting(undefined);
 globalThis.fetch = realFetch;
 if (existsSync(process.env.HATCHKIT_CONF_DIR!))
   rmSync(process.env.HATCHKIT_CONF_DIR!, { recursive: true, force: true });
+rmSync(backupWorld.dir, { recursive: true, force: true });
 
 console.log("\n=== SUMMARY ===");
 let allOk = true;

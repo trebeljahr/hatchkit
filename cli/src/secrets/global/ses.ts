@@ -29,6 +29,7 @@ import {
   UpdateAccessKeyCommand,
 } from "@aws-sdk/client-iam";
 import { GetCallerIdentityCommand, STSClient } from "@aws-sdk/client-sts";
+import { backupHostExec, backupHosts } from "../../backups/provider.js";
 import { getListmonkConfig, getSesConfig, getStore } from "../../config.js";
 import { planListmonkSmtpSwap, swapListmonkSmtpCredentials } from "../../provision/listmonk.js";
 import { deriveSesSmtpPassword, probeSes, type SesAuth } from "../../provision/ses.js";
@@ -43,6 +44,11 @@ import {
   promptPasted,
   rejectedLine,
 } from "./prompt.js";
+import {
+  type BackupHostSmtpDeps,
+  planBackupHostSmtp,
+  swapBackupHostSmtp,
+} from "./backup-hosts.js";
 import { checkSmtpAuth, type SmtpAuthOptions, type SmtpAuthResult } from "./smtp-auth.js";
 import type {
   ConsumerAuditEntry,
@@ -178,6 +184,9 @@ interface SesDeps {
   timing: { attempts: number; delayMs: number };
   /** Resolve the ListMonk the SMTP settings live on (null = none). */
   listmonk(): ReturnType<typeof getListmonkConfig>;
+  /** The backup hosts, whose alert mail logs in with this key, and the
+   *  SSH path the backup commands use. See backup-hosts.ts. */
+  backupHosts: BackupHostSmtpDeps;
 }
 
 const defaultDeps: SesDeps = {
@@ -187,6 +196,7 @@ const defaultDeps: SesDeps = {
   smtpAuth: checkSmtpAuth,
   timing: { attempts: 8, delayMs: 5000 },
   listmonk: getListmonkConfig,
+  backupHosts: { hosts: backupHosts, exec: backupHostExec },
 };
 let deps: SesDeps = defaultDeps;
 
@@ -252,6 +262,91 @@ function smtpHost(region: string): string {
   return `email-smtp.${region}.amazonaws.com`;
 }
 
+async function planListmonkService(ctx: GlobalRotationContext): Promise<ConsumerAuditEntry[]> {
+  const s = scratch(ctx);
+  const base: ConsumerAuditEntry = {
+    kind: "service",
+    name: "ListMonk SMTP settings",
+    keys: ["smtp[].username", "smtp[].password"],
+    status: "planned",
+  };
+  const auth = await deps.listmonk();
+  if (!auth) return [{ ...base, status: "skipped", reason: "ListMonk is not configured" }];
+  // On --resume the keychain already holds the new key; the relay to
+  // swap is the one still on the old key from the rollback blob.
+  const oldId = ctx.resumeOld?.handle.accessKeyId ?? s.oldKey?.accessKeyId;
+  if (!oldId) return [base];
+  try {
+    const plan = await planListmonkSmtpSwap(oldId, auth);
+    if (plan.matched === 0) {
+      return [
+        { ...base, status: "unchanged", reason: "no SMTP server logs in with the old key" },
+      ];
+    }
+    return [
+      {
+        ...base,
+        reason: plan.blocked
+          ? `needs a manual paste, so the old key will be held: ${plan.blocked}`
+          : `${plan.matched} SMTP server(s) log in with the old key`,
+      },
+    ];
+  } catch (err) {
+    return [{ ...base, status: "skipped", reason: redactErrorMessage((err as Error).message) }];
+  }
+}
+
+async function updateListmonkService(
+  _ctx: GlobalRotationContext,
+  old: OldCred,
+  fresh: NewCred,
+): Promise<ConsumerAuditEntry[]> {
+  const base: ConsumerAuditEntry = {
+    kind: "service",
+    name: "ListMonk SMTP settings",
+    keys: ["smtp[].username", "smtp[].password"],
+    status: "updated",
+  };
+  const auth = await deps.listmonk();
+  if (!auth) return [{ ...base, status: "skipped", reason: "ListMonk is not configured" }];
+  try {
+    const res = await swapListmonkSmtpCredentials(
+      {
+        oldUsername: old.values.SES_SMTP_USERNAME,
+        username: fresh.values.SES_SMTP_USERNAME,
+        password: fresh.values.SES_SMTP_PASSWORD,
+      },
+      auth,
+      { reloadDelayMs: deps.timing.delayMs },
+    );
+    if (res.matched === 0) {
+      return [
+        { ...base, status: "unchanged", reason: "no SMTP server logs in with the old key" },
+      ];
+    }
+    // Blocked: ListMonk still sends with the old key, so this must hold
+    // the revoke until the operator pastes the new login by hand.
+    if (!res.written) return [{ ...base, status: "failed", reason: res.reason }];
+    return [
+      {
+        ...base,
+        reason: `${res.matched} SMTP server(s) updated${res.needsRestart ? "; a campaign is running, so ListMonk applies it on its next restart" : ""}`,
+      },
+    ];
+  } catch (err) {
+    const msg = redactErrorMessage((err as Error).message);
+    return [
+      {
+        ...base,
+        status: "failed",
+        reason: /permission denied|403/.test(msg)
+          ? "the ListMonk API user lacks settings:manage; paste the new SMTP login in ListMonk → Settings → SMTP"
+          : msg,
+      },
+    ];
+  }
+}
+
 export const sesRotator: GlobalRotator = {
   name: "ses",
   label: "AWS SES IAM key (SES_SMTP_USERNAME / SES_SMTP_PASSWORD)",
@@ -261,7 +356,7 @@ export const sesRotator: GlobalRotator = {
   planNotes() {
     return [
       "IAM allows two access keys per user: the new key is created next to the current one. The old key is deactivated, then deleted, once every consumer holds the new pair.",
-      "SES_SMTP_USERNAME is the access key id and SES_SMTP_PASSWORD derives from its secret, so both change in every consumer, and in ListMonk's SMTP settings.",
+      "SES_SMTP_USERNAME is the access key id and SES_SMTP_PASSWORD derives from its secret, so both change in every consumer, in ListMonk's SMTP settings, and in the alert-mail login of every backup host (/etc/hatchkit-backups/alert-smtp.json).",
       "Running apps keep sending with the old pair until they redeploy. After the old key is deleted those sends fail, so push and redeploy right after the run.",
     ];
   },
@@ -490,84 +585,24 @@ export const sesRotator: GlobalRotator = {
   },
 
   async planServices(ctx): Promise<ConsumerAuditEntry[]> {
-    const s = scratch(ctx);
-    const base: ConsumerAuditEntry = {
-      kind: "service",
-      name: "ListMonk SMTP settings",
-      keys: ["smtp[].username", "smtp[].password"],
-      status: "planned",
-    };
-    const auth = await deps.listmonk();
-    if (!auth) return [{ ...base, status: "skipped", reason: "ListMonk is not configured" }];
-    // On --resume the keychain already holds the new key; the relay to
-    // swap is the one still on the old key from the rollback blob.
-    const oldId = ctx.resumeOld?.handle.accessKeyId ?? s.oldKey?.accessKeyId;
-    if (!oldId) return [base];
-    try {
-      const plan = await planListmonkSmtpSwap(oldId, auth);
-      if (plan.matched === 0) {
-        return [
-          { ...base, status: "unchanged", reason: "no SMTP server logs in with the old key" },
-        ];
-      }
-      return [
-        {
-          ...base,
-          reason: plan.blocked
-            ? `needs a manual paste, so the old key will be held: ${plan.blocked}`
-            : `${plan.matched} SMTP server(s) log in with the old key`,
-        },
-      ];
-    } catch (err) {
-      return [{ ...base, status: "skipped", reason: redactErrorMessage((err as Error).message) }];
-    }
+    // On --resume the keychain already holds the new key; the consumers
+    // to swap are the ones still on the old key from the rollback blob.
+    const oldId = ctx.resumeOld?.handle.accessKeyId ?? scratch(ctx).oldKey?.accessKeyId;
+    return [
+      ...(await planListmonkService(ctx)),
+      ...(await planBackupHostSmtp(deps.backupHosts, oldId)),
+    ];
   },
 
-  async updateServices(_ctx, old, fresh): Promise<ConsumerAuditEntry[]> {
-    const base: ConsumerAuditEntry = {
-      kind: "service",
-      name: "ListMonk SMTP settings",
-      keys: ["smtp[].username", "smtp[].password"],
-      status: "updated",
-    };
-    const auth = await deps.listmonk();
-    if (!auth) return [{ ...base, status: "skipped", reason: "ListMonk is not configured" }];
-    try {
-      const res = await swapListmonkSmtpCredentials(
-        {
-          oldUsername: old.values.SES_SMTP_USERNAME,
-          username: fresh.values.SES_SMTP_USERNAME,
-          password: fresh.values.SES_SMTP_PASSWORD,
-        },
-        auth,
-        { reloadDelayMs: deps.timing.delayMs },
-      );
-      if (res.matched === 0) {
-        return [
-          { ...base, status: "unchanged", reason: "no SMTP server logs in with the old key" },
-        ];
-      }
-      // Blocked: ListMonk still sends with the old key, so this must hold
-      // the revoke until the operator pastes the new login by hand.
-      if (!res.written) return [{ ...base, status: "failed", reason: res.reason }];
-      return [
-        {
-          ...base,
-          reason: `${res.matched} SMTP server(s) updated${res.needsRestart ? "; a campaign is running, so ListMonk applies it on its next restart" : ""}`,
-        },
-      ];
-    } catch (err) {
-      const msg = redactErrorMessage((err as Error).message);
-      return [
-        {
-          ...base,
-          status: "failed",
-          reason: /permission denied|403/.test(msg)
-            ? "the ListMonk API user lacks settings:manage; paste the new SMTP login in ListMonk → Settings → SMTP"
-            : msg,
-        },
-      ];
-    }
+  async updateServices(ctx, old, fresh): Promise<ConsumerAuditEntry[]> {
+    return [
+      ...(await updateListmonkService(ctx, old, fresh)),
+      ...(await swapBackupHostSmtp(deps.backupHosts, {
+        oldUsername: old.values.SES_SMTP_USERNAME,
+        username: fresh.values.SES_SMTP_USERNAME,
+        password: fresh.values.SES_SMTP_PASSWORD,
+      })),
+    ];
   },
 
   async revoke(ctx, old) {
