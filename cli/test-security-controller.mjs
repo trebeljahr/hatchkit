@@ -143,4 +143,13 @@ console.log('Per-host authentication, cross-host denial and replay limiting pass
   for(const item of doc.sections.needs)assert.equal(item.command,'tailscale ssh box-1 sudo cat /var/lib/hatchkit-backups/file-integrity-status.json');
   assert.equal(monitorDocument(['app-vps: process needs attention (2 finding(s))'],[],false).sections.needs[0].command,'hatchkit host integrity --host app-vps --json');
 }
+// `/open` lists a host as "no digest yet" only when it owes one.
+{
+  const store=new Map();
+  const local={PING_KEYS:JSON.stringify({'app-vps':'APP_PING_KEY','box-1':{key:'BOX_PING_KEY',checks:['files']}}),READER_KEY:'r'.repeat(43),
+    STATE:{get:async k=>store.has(k)?{json:async()=>structuredClone(store.get(k))}:null,put:async(k,v)=>store.set(k,JSON.parse(v))}};
+  const open=await (await worker.fetch(new Request('https://monitor.example.com/open',{headers:{Authorization:`Bearer ${'r'.repeat(43)}`}}),local)).json();
+  assert.deepEqual(open.received,{'app-vps':null});
+  assert(open.sections.needs.some(item=>item.what.startsWith('box-1: publisher missing')));
+}
 console.log('security controller: files-only hosts ok');

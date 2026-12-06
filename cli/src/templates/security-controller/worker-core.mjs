@@ -199,7 +199,12 @@ export default {
       if(!resolver && !(url.pathname==='/open' && await authorized(bearer,env.READER_KEY)))return new Response('Forbidden',{status:403});
       let hosts;try {hosts=Object.keys(hostsOf(env));} catch {return new Response('Not configured',{status:503});}
       const issues=await monitorIssues(env);
-      if(url.pathname==='/open')return Response.json(await openItems(env,hosts,issues));
+      if(url.pathname==='/open') {
+        const open=await openItems(env,hosts,issues);
+        // A host that owes no advisory check has no digest to post; do not list it as waiting.
+        for(const [host,names] of Object.entries(checksOf(env))) if(!names.includes('advisory')&&!open.received[host])delete open.received[host];
+        return Response.json(open);
+      }
       let body;try {body=await readSmall(request);} catch {return new Response('Invalid body',{status:400});}
       const result=await resolveItems(env,hosts,issues,body);
       return Response.json(result.body,{status:result.status});
