@@ -1,11 +1,14 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { hostState, isolateBackupHost } from "./isolation.js";
 import {
-  backupCredentials,
   backupHost,
+  backupHostCredentials,
   backupHostExec,
   backupProvider,
   DEFAULT_BACKUP_SCHEDULE,
+  hostIsolated,
+  hostRepositoryBase,
 } from "./provider.js";
 
 // The payload travels only over Tailscale SSH stdin. Secrets never become argv,
@@ -52,20 +55,29 @@ export function backupTimer(unit: string, schedule: string): string {
 }
 
 export async function installBackupHost(dryRun = false, hostName?: string) {
-  const provider = backupProvider();
-  const host = backupHost(hostName);
+  let host = backupHost(hostName);
   const schedule = host.schedule ?? DEFAULT_BACKUP_SCHEDULE;
   const summary = {
     host,
     schedule: `daily ${schedule} UTC (+ up to 15 min); the installer does not enable the timer`,
   };
+  const sharedWarning = `${host.name} holds the key pair every older backup host shares. Move it to its own bucket: hatchkit backup isolate --host ${host.name} --dry-run`;
   if (dryRun)
     return {
       ...summary,
-      repositoryBase: provider.repositoryBase,
+      repositoryBase: hostRepositoryBase(backupProvider(), host),
+      storage: hostIsolated(host)
+        ? "the host's own bucket and key pair"
+        : "a host without a runner gets its own bucket and key pair first; a host that has one keeps the shared key pair until hatchkit backup isolate",
       applied: false,
       scheduleChanged: false,
     };
+  // A new host never receives the shared key pair (backups/isolation.ts).
+  if (!hostIsolated(host) && !(await hostState(host)).installed) {
+    await isolateBackupHost(host.name, false);
+    host = backupHost(host.name);
+  }
+  const provider = backupProvider();
   const directory = fileURLToPath(new URL("../templates/backups/", import.meta.url));
   const files = Object.fromEntries(
     [
@@ -88,13 +100,15 @@ export async function installBackupHost(dryRun = false, hostName?: string) {
   );
   files["hatchkit-backups.timer"] = backupTimer(files["hatchkit-backups.timer"], schedule);
   const payload = {
-    repositoryBase: provider.repositoryBase,
-    credentials: await backupCredentials(),
+    repositoryBase: hostRepositoryBase(provider, host),
+    credentials: await backupHostCredentials(host),
     files,
   };
   const script = Buffer.from(INSTALL).toString("base64");
   return {
     ...summary,
+    host,
+    ...(hostIsolated(host) ? {} : { warning: sharedWarning }),
     ...JSON.parse(
       await backupHostExec(
         host,

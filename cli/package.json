@@ -52,6 +52,7 @@
     "test:record-ship": "node scripts/test.mjs test-record-ship.ts",
     "test:backup-host-exec": "node scripts/test.mjs test-backup-host-exec.ts",
     "test:backup-hosts": "node scripts/test.mjs test-backup-hosts.ts",
+    "test:backup-isolation": "node scripts/test.mjs test-backup-isolation.ts",
     "test:host-integrity": "node scripts/test.mjs test-host-integrity.ts",
     "test:host-integrity-docker": "node scripts/test.mjs test-host-integrity-docker.ts",
     "test:update-watch": "node scripts/test.mjs test-update-watch.ts",

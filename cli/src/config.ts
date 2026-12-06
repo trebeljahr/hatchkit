@@ -181,12 +181,26 @@ export interface BackupHostMeta {
   serverUuid: string;
   /** Daily start of `hatchkit-backups.timer`, "HH:MM" UTC. Default 16:00. */
   schedule?: string;
+  /** The host's own bucket and the id of the R2 token scoped to it
+   *  (backups/isolation.ts). Both set: the host is off the shared
+   *  credential. Neither: it still uses `repositoryBase` and the shared
+   *  keychain credential. */
+  bucket?: string;
+  tokenId?: string;
+  /** Newest complete copy of this host's repositories in the locked
+   *  bucket, written by `hatchkit backup protect`. */
+  protectedGeneration?: { id: string; completedAt: string; protectedUntil: string };
 }
 
-/** Every host shares the repository base and the keychain credentials;
- *  each project's restic repository lives on exactly one host's policy. */
+/** `repositoryBase` and the shared keychain credential serve hosts set up
+ *  before per-host buckets; every other host has its own bucket and token.
+ *  Each project's restic repository lives on exactly one host's policy. */
 export interface BackupProviderMeta extends ProviderStatus {
   repositoryBase: string;
+  /** Bucket with a lock rule that holds copies no host credential reaches. */
+  protectedBucket?: string;
+  /** Set once the shared key pair was deleted at Cloudflare. */
+  sharedCredential?: "revoked";
   /** Backup hosts by name. */
   hosts: Record<string, BackupHostMeta>;
   /** Before multi-host support: the one host. Read as `hosts`, named

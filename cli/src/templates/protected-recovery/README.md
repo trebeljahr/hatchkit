@@ -1,8 +1,12 @@
 # Protected recovery generation engine
 
-Prepared implementation; no bucket, credentials, job or payload copy is created
-by importing these files. Activation requires explicit approval naming the backup
-records and destination. Fixture tests never use real credentials or data.
+`hatchkit backup protect` runs this engine (`cli/src/backups/isolation.ts`):
+`--setup` creates the destination bucket with its lock and expiry rules and
+proves the lock with a real write; each later run copies one backup host's
+bucket with a token minted for that run. Importing these files creates
+nothing. Fixture tests never use real credentials or data. Still open: a
+schedule, an alert that does not depend on the operator's machine, and a
+restore drill from a protected generation.
 
 The intended copy source is the existing private restic backup bucket containing
 registered server databases, persistent uploads/files and configuration. Asset

@@ -2136,6 +2136,33 @@ async function checkBackupSources(): Promise<CheckResult[]> {
   ];
 }
 
+/** A backup host that still holds the key pair every host shared can read
+ *  and delete all of their backups; a host whose locked copy is missing or
+ *  old can delete its own history. Local config only. */
+async function checkBackupIsolation(): Promise<CheckResult[]> {
+  const { backupIsolationFindings } = await import("./backups/isolation.js");
+  let findings: ReturnType<typeof backupIsolationFindings>;
+  try {
+    findings = backupIsolationFindings();
+  } catch {
+    return [];
+  }
+  if (findings.length === 0)
+    return [
+      {
+        name: "Backup hosts hold only their own credential",
+        status: "ok",
+        detail: "own bucket and key pair per host; locked copies are current",
+      },
+    ];
+  return findings.map((finding) => ({
+    name: finding.host ? `Backup credential of ${finding.host}` : "Shared backup credential",
+    status: "warn" as const,
+    detail: finding.detail,
+    hint: [`Preview: ${finding.fix}`],
+  }));
+}
+
 /** The skip row for a provider `hatchkit config pause` marked as
  *  stopped on purpose, or undefined when it should be checked. */
 export function pausedResult(id: PausableProvider): CheckResult | undefined {
@@ -2263,6 +2290,10 @@ export async function collectDoctorResults(progress?: DoctorProgress): Promise<C
     {
       label: "backup sources",
       run: () => guardedDoctorCheck("checkBackupSources", () => checkBackupSources()),
+    },
+    {
+      label: "backup credentials",
+      run: () => guardedDoctorCheck("checkBackupIsolation", () => checkBackupIsolation()),
     },
     // Read-only scan of the same host for signs of a compromised container
     // (the 2026-10-18 Plausible miner ran for days unnoticed). [] when no

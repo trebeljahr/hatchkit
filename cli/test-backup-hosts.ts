@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runBackupCommand } from "./src/backups/command.js";
 import { backupTimer, installBackupHost } from "./src/backups/install.js";
+import { _setIsolationDepsForTests } from "./src/backups/isolation.js";
 import {
   backupHost,
   backupHosts,
@@ -34,7 +35,8 @@ const dir = mkdtempSync(join(tmpdir(), "hatchkit-backup-hosts-"));
 const originalPath = process.env.PATH;
 const originalLog = console.log;
 
-const REPO = "s3:https://account.eu.r2.cloudflarestorage.com/hatchkit-project-backups";
+const REPO =
+  "s3:https://0123456789abcdef0123456789abcdef.eu.r2.cloudflarestorage.com/hatchkit-project-backups";
 const DEDICATED = "root@app-vps";
 const SHARED = "root@ops-vps";
 
@@ -92,6 +94,7 @@ const program = code ? Buffer.from(code, "base64").toString() : "";
 const mode = (command.match(/sys\\.argv=\\["register\\.py","(\\w+)"\\]/) || [])[1];
 const kind = mode ? "register-" + mode
   : program.includes("'installed':path.exists()") ? "projects"
+  : program.includes("'timerActive'") ? "state"
   : program.includes("hatchkit-backup-install") ? "install"
   : command.startsWith("python3 - ") ? "runner-" + command.split(" ")[2]
   : command.includes("runner.py status") ? "status"
@@ -131,6 +134,7 @@ if (mode === "replace" || mode === "remove") {
   out({ project: name, deregistered: true, snapshotsKept: true });
 }
 if (kind === "projects") out({ installed: host.installed, projects: host.installed ? host.projects : [] });
+if (kind === "state") out({ installed: host.installed, repositoryBase: host.installed ? ${JSON.stringify(REPO)} : null, projects: host.installed ? host.projects.map((p) => p.name) : [], timerActive: false, running: false });
 if (kind === "install") {
   host.timer = JSON.parse(input).files["hatchkit-backups.timer"];
   host.installed = true;
@@ -401,11 +405,34 @@ try {
   chmodSync(join(dir, "tailscale"), 0o700);
   process.env.PATH = `${dir}:${originalPath}`;
 
-  // install sends the host's own schedule, and only to that host.
+  // install sends the host's own schedule, and only to that host. A host
+  // without a runner first gets its own bucket and key pair
+  // (test-backup-isolation.ts covers that part).
+  const madeBuckets: string[] = [];
+  _setIsolationDepsForTests({
+    admin: async () =>
+      ({
+        bucket: async () => null,
+        createBucket: async (name: string) => void madeBuckets.push(name),
+        mintToken: async () => ({
+          tokenId: "c".repeat(32),
+          accessKeyId: "c".repeat(32),
+          secretAccessKey: "d".repeat(64),
+        }),
+      }) as never,
+    record: async () => {},
+  });
   const installed = await installBackupHost(false, "ops-vps");
+  _setIsolationDepsForTests(undefined);
   assert.equal(installed.installed, true);
   assert.match(read().hosts[SHARED].timer ?? "", /^OnCalendar=\*-\*-\* 17:00:00 UTC$/m);
-  assert.deepEqual(calls(), [{ target: SHARED, kind: "install" }]);
+  assert.deepEqual(calls(), [
+    { target: SHARED, kind: "state" },
+    { target: SHARED, kind: "state" },
+    { target: SHARED, kind: "install" },
+  ]);
+  assert.deepEqual(madeBuckets, ["hatchkit-project-backups-ops-vps"]);
+  assert.equal(backupHost("ops-vps").bucket, "hatchkit-project-backups-ops-vps");
 
   // A project's host is found by asking every host; --host skips that.
   resetCalls();

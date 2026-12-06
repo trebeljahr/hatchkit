@@ -29,6 +29,7 @@ export type BackupProviderInput = Omit<BackupProviderMeta, "hosts"> & {
 export const DEFAULT_BACKUP_SCHEDULE = "16:00";
 const HOST_NAME = /^[a-z0-9][a-z0-9.-]{0,62}$/;
 const SCHEDULE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const BUCKET = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 /** A legacy single host is named after its Tailscale hostname. */
 export function legacyBackupHostName(target: string): string {
@@ -51,11 +52,19 @@ export function validateBackupHost(name: string, value: BackupHostMeta): BackupH
   }
   if (value.schedule !== undefined && !SCHEDULE.test(value.schedule))
     throw new Error(`Backup schedules are a daily UTC time as HH:MM (got "${value.schedule}").`);
+  if ((value.bucket === undefined) !== (value.tokenId === undefined))
+    throw new Error(`Backup host ${name} needs both bucket and tokenId, or neither.`);
+  if (value.bucket !== undefined && !BUCKET.test(value.bucket))
+    throw new Error(`Backup host ${name} has an invalid bucket name.`);
+  if (value.tokenId !== undefined && !/^[0-9a-f]{32}$/.test(value.tokenId))
+    throw new Error(`Backup host ${name} has an invalid token id.`);
   return {
     transport: "tailscale",
     target: value.target,
     serverUuid: value.serverUuid,
     ...(value.schedule ? { schedule: value.schedule } : {}),
+    ...(value.bucket && value.tokenId ? { bucket: value.bucket, tokenId: value.tokenId } : {}),
+    ...(value.protectedGeneration ? { protectedGeneration: value.protectedGeneration } : {}),
   };
 }
 
@@ -89,11 +98,15 @@ export function validateBackupProvider(value: BackupProviderInput): BackupProvid
     if (new Set(list.map((host) => host[key])).size !== list.length)
       throw new Error(`Two backup hosts share one ${key}; each host needs its own.`);
   }
+  if (value.protectedBucket !== undefined && !BUCKET.test(value.protectedBucket))
+    throw new Error("providers.backups.protectedBucket is not a bucket name.");
   return {
     status: "configured",
     repositoryBase: value.repositoryBase,
     hosts,
     autoRegister: value.autoRegister === true,
+    ...(value.protectedBucket ? { protectedBucket: value.protectedBucket } : {}),
+    ...(value.sharedCredential === "revoked" ? { sharedCredential: "revoked" as const } : {}),
   };
 }
 
@@ -103,13 +116,27 @@ export async function configureBackupProvider(
   const given = validateBackupProvider(input);
   // Hosts the input does not name stay configured: re-running configure
   // with an old single-host file must not drop a second host.
-  let kept: Record<string, BackupHostMeta> = {};
+  // A host's own bucket, token id and protected generation are written by
+  // isolate and protect, never by the input file: they stay too.
+  let kept: Partial<BackupProviderMeta> = {};
   try {
-    kept = backupProvider().hosts;
+    kept = backupProvider();
   } catch {
     // Not configured yet, or unreadable: configure is how that is fixed.
   }
-  const metadata = validateBackupProvider({ ...given, hosts: { ...kept, ...given.hosts } });
+  if (kept.repositoryBase && kept.repositoryBase !== given.repositoryBase)
+    throw new Error(
+      "The repository URL differs from the configured one. Hosts and their retained backups point at the configured bucket; keep it.",
+    );
+  const hosts: Record<string, BackupHostMeta> = { ...kept.hosts };
+  for (const [name, host] of Object.entries(given.hosts))
+    hosts[name] = { ...kept.hosts?.[name], ...host };
+  const metadata = validateBackupProvider({
+    ...given,
+    hosts,
+    protectedBucket: kept.protectedBucket,
+    sharedCredential: kept.sharedCredential,
+  });
   for (const path of [input.credentialsFile, input.passwordFile]) {
     if (statSync(path).mode & 0o077)
       throw new Error("Credential input files must be readable only by their owner.");
@@ -169,8 +196,8 @@ export function backupHostForServer(serverUuid: string): BackupHost | undefined 
   return backupHosts().find((host) => host.serverUuid === serverUuid);
 }
 
-/** `backup add-host`: one more host for the same bucket and credentials.
- *  Local config only; `backup install --host <name>` sets the host up. */
+/** `backup add-host`: one more host. Local config only; `backup install
+ *  --host <name>` gives it its own bucket and credential and sets it up. */
 export function addBackupHost(input: {
   name: string;
   target: string;
@@ -208,6 +235,71 @@ export function forgetBackupHost(name: string) {
   getStore().set("providers.backups", validateBackupProvider({ ...provider, hosts }));
 }
 
+/** Keychain account of one host's own key pair and recovery password. */
+export function hostCredentialKey(name: string): string {
+  return `backups:r2:host:${name}`;
+}
+
+/** True once the host has its own bucket and a token scoped to it. */
+export function hostIsolated(host: BackupHostMeta): host is BackupHostMeta & {
+  bucket: string;
+  tokenId: string;
+} {
+  return !!host.bucket && !!host.tokenId;
+}
+
+/** Where the host's restic repositories live: its own bucket, or the
+ *  shared one for a host that was not moved yet. */
+export function hostRepositoryBase(provider: BackupProviderMeta, host: BackupHostMeta): string {
+  if (!hostIsolated(host)) return provider.repositoryBase;
+  const url = new URL(provider.repositoryBase.slice(3));
+  return `s3:${url.origin}/${host.bucket}`;
+}
+
+function parseCredentials(value: string | null, missing: string): BackupCredentials {
+  if (!value) throw new Error(missing);
+  const parsed = JSON.parse(value) as BackupCredentials;
+  if (validateS3KeyPair("r2", parsed.accessKeyId, parsed.secretAccessKey) || !parsed.password)
+    throw new Error("Invalid backup credentials in the OS keychain.");
+  return parsed;
+}
+
+/** The key pair and recovery password `host` runs with. */
+export async function backupHostCredentials(host: BackupHost): Promise<BackupCredentials> {
+  if (!hostIsolated(host)) return backupCredentials();
+  return parseCredentials(
+    await getSecret(hostCredentialKey(host.name)),
+    `The credential of backup host ${host.name} is missing from the OS keychain. Without its recovery password the host's backups cannot be read.`,
+  );
+}
+
+export async function storeBackupHostCredentials(name: string, value: BackupCredentials) {
+  const serialized = JSON.stringify(value);
+  await setSecret(hostCredentialKey(name), serialized);
+  if ((await getSecret(hostCredentialKey(name))) !== serialized)
+    throw new Error(`Could not store the credential of backup host ${name} in the OS keychain.`);
+}
+
+/** Patch one host's stored metadata (bucket, token id, protected generation). */
+export function patchBackupHost(name: string, patch: Partial<BackupHostMeta>) {
+  const provider = backupProvider();
+  if (!provider.hosts[name]) throw new Error(`No backup host named ${name}.`);
+  getStore().set(
+    "providers.backups",
+    validateBackupProvider({
+      ...provider,
+      hosts: { ...provider.hosts, [name]: { ...provider.hosts[name], ...patch } },
+    }),
+  );
+}
+
+export function patchBackupProvider(
+  patch: Pick<BackupProviderMeta, "protectedBucket" | "sharedCredential">,
+) {
+  getStore().set("providers.backups", validateBackupProvider({ ...backupProvider(), ...patch }));
+}
+
+/** The shared key pair of hosts set up before per-host buckets. */
 export async function backupCredentials(): Promise<BackupCredentials> {
   const value = await getSecret(SECRET_KEYS.backupCredentials);
   if (!value)

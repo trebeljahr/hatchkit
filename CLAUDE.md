@@ -141,6 +141,15 @@ rotation URL, scopes, and `hatchkit config add <provider>` command.
   Several backup hosts: `backup hosts`, `backup add-host`; `--host <name>`
   picks one, else a `--project` command finds the project's host. A project
   lives on one host; `backup register` on another host moves it (guarded).
+  Each host has its own bucket (`<shared-bucket>-<host>`) and an R2 token
+  scoped to it; `backup install` gives a new host both. `backup isolate
+  --host <name>` moves a host off the key pair older hosts share (copy,
+  then switch, timer held), `--revoke-shared` deletes that key pair last.
+  `backup protect [--setup]` copies each isolated host's repositories into
+  a bucket whose lock rule refuses delete for 90 days, with a token that
+  lives for the run. Production writes: `--dry-run` and ask first. See
+  `cli/src/backups/isolation.ts` for why (R2 tokens scope to buckets, write
+  includes delete); test `test-backup-isolation.ts`.
 - `hatchkit host integrity [--cpu-window <s>] [--json]`: read-only scan of
   the backup host for a compromised container (deleted binaries, process
   names the image does not explain, new files in /tmp, /var/tmp, /dev/shm,

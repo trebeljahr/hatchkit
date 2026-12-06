@@ -38,7 +38,9 @@ export async function inventory(store,bucket,p,source=false,deadline=()=>{}) {
       seen.add(obj.key);
       if(source) validateSourceKey(obj.key,p);
       rows.push({key:obj.key,size:obj.size,etag:obj.etag});
-      if(rows.length>p.maxObjects) fail('object-budget-exceeded');
+      // The object ceiling bounds one copy. The destination keeps every
+      // generation until it expires, so only the page budget bounds its listing.
+      if(source&&rows.length>p.maxObjects) fail('object-budget-exceeded');
     }
     if(!result.truncated) return rows.sort((a,b)=>a.key.localeCompare(b.key));
     if(!result.cursor||result.cursor===cursor) fail('invalid-pagination');

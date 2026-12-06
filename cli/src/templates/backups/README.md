@@ -52,10 +52,58 @@ and refuses to replace a different existing source policy; `--replace` swaps it.
 
 ## More than one backup host
 
-Every host uses the same bucket, repository base and keychain credential.
+Each host has its own bucket, `<shared-bucket>-<host>`, and a key pair that
+reaches only that bucket: root on one host cannot read or delete another
+host's backups. `backup install` gives a host without a runner both, and a
+recovery password of its own (OS keychain, `backups:r2:host:<name>`).
 Each project lives in exactly one host's policy: its restic repository is
-`<repositoryBase>/<project>`, and two hosts writing it would prune each
+`<host bucket>/<project>`, and two hosts writing it would prune each
 other's snapshots.
+
+### Hosts set up before per-host buckets
+
+They hold one key pair for one bucket with every project in it.
+`backup status` and `doctor` name each such host.
+
+```sh
+hatchkit backup isolate --host app-vps --dry-run   # plan, object count
+hatchkit backup isolate --host app-vps             # bucket, key, copy, switch
+hatchkit backup run --host app-vps                 # then: backup status
+hatchkit backup isolate --revoke-shared --dry-run  # once every host moved
+```
+
+`isolate` copies the host's repositories server-side with a token that lives
+for that run, holds the timer meanwhile, and switches the host only after
+the new key reads every repository in the new bucket. The shared bucket is
+never changed. A failed run changes nothing on the host; running it again
+resumes. The host keeps its recovery password.
+
+### History a host cannot delete
+
+A host's key can delete in its own bucket: restic prunes with it. R2 has no
+write-only permission, and a lock rule on the live repository would break
+the nightly run. So the copy that survives a compromised host lives in a
+second bucket:
+
+```sh
+hatchkit backup protect --setup --dry-run   # <shared-bucket>-protected
+hatchkit backup protect --setup             # lock + expiry rule, proven by a write
+hatchkit backup protect --dry-run           # sizes against the copy limits
+hatchkit backup protect                     # weekly; one copy per isolated host
+```
+
+Each run copies a host's whole repository tree to
+`generations/<id>/repository/<project>/`. A lock rule refuses overwrite and
+delete under `generations/` for 90 days to every credential; objects expire
+after 120. The token that copies is minted for the run and deleted after
+it. No host holds a key for this bucket, and `protect` refuses a host whose
+token reaches more than its own bucket. One copy holds at most 2 GiB and
+4,000 objects, the bucket 20 GiB (`../protected-recovery/README.md`).
+Nothing schedules `protect`: run it weekly. `status` and `doctor` report a
+copy older than 8 days. To read a copy, point restic at
+`s3:<endpoint>/<protected bucket>/generations/<id>/repository/<project>`
+with a read-only token for that bucket and the host's recovery password.
+Whoever controls the Cloudflare account can remove the lock rule.
 
 ```sh
 hatchkit backup hosts

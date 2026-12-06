@@ -5,6 +5,12 @@ import { readManifestWithMigrationInfo } from "../scaffold/manifest.js";
 import { configureBackupAlerts } from "./alerts.js";
 import { installBackupHost } from "./install.js";
 import {
+  backupIsolationFindings,
+  isolateBackupHost,
+  protectBackups,
+  revokeSharedCredential,
+} from "./isolation.js";
+import {
   addBackupHost,
   type BackupHost,
   backupHost,
@@ -14,6 +20,7 @@ import {
   configureBackupProvider,
   DEFAULT_BACKUP_SCHEDULE,
   forgetBackupHost,
+  hostIsolated,
 } from "./provider.js";
 import { backupSnapshots, restoreBackup } from "./recovery.js";
 import { registerBackupProject, registeredElsewhere, registrationHost } from "./register.js";
@@ -49,8 +56,25 @@ export const BACKUP_USAGE = `Usage:
   hatchkit backup sources [--project <name>] [--host <name>] [--json]
   hatchkit backup update-source --project <name> --source <source> (--container <name> | --remove) [--host <name>] [--dry-run] [--json]
   hatchkit backup deregister --project <name> [--host <name>] [--dry-run] [--json]
+  hatchkit backup isolate (--host <name> | --revoke-shared) [--dry-run] [--json]
+  hatchkit backup protect [--setup] [--host <name>] [--projects <a,b>] [--dry-run] [--json]
 
-Backup hosts share one R2 bucket and one keychain credential. Each project lives
+Each backup host has its own R2 bucket (<shared-bucket>-<host>) and a key pair
+that reaches only that bucket, so root on one host cannot read or delete another
+host's backups. install gives a host without a runner both. A host set up before
+that still holds the key pair all of them shared; status and doctor name it.
+isolate --host moves it: bucket, key pair, a server-side copy of its repositories,
+then the switch, made only after the new key reads every repository in the new
+bucket. The timer is held meanwhile and the shared bucket is left as it is.
+isolate --revoke-shared deletes the shared key pair once no host uses it.
+A host's own key can still delete in its own bucket (restic prunes). protect copies
+each isolated host's repositories into <shared-bucket>-protected, where a lock rule
+refuses overwrite and delete for 90 days to every credential, with a token that
+lives for that run; no host holds a key for that bucket. protect --setup creates
+the bucket and its rules and proves the lock with a real write. Run protect weekly;
+status and doctor report a copy older than 8 days. --dry-run first on all of them.
+
+Each project lives
 in exactly one host's policy (one restic repository per project; two hosts
 writing it would prune each other's snapshots). --host picks the host. Without
 it, a command with --project asks every host which one holds the project;
@@ -167,6 +191,9 @@ async function hostStatus(host: BackupHost, project?: string) {
     target: host.target,
     serverUuid: host.serverUuid,
     schedule: `${host.schedule ?? DEFAULT_BACKUP_SCHEDULE} UTC`,
+    credential: hostIsolated(host) ? "own" : "shared",
+    ...(host.bucket ? { bucket: host.bucket } : {}),
+    protectedGeneration: host.protectedGeneration ?? null,
   };
   try {
     row.status = JSON.parse(
@@ -210,6 +237,8 @@ const HOST_COMMANDS = new Set([
   "update-source",
   "deregister",
   "remove-host",
+  "isolate",
+  "protect",
 ]);
 
 export async function runBackupCommand(args: string[], cwd = process.cwd()): Promise<void> {
@@ -226,7 +255,11 @@ export async function runBackupCommand(args: string[], cwd = process.cwd()): Pro
       dryRun = true;
       continue;
     }
-    if (["--remove", "--replace", "--enable", "--disable"].includes(flag)) {
+    if (
+      ["--remove", "--replace", "--enable", "--disable", "--revoke-shared", "--setup"].includes(
+        flag,
+      )
+    ) {
       switches.add(flag);
       continue;
     }
@@ -245,6 +278,7 @@ export async function runBackupCommand(args: string[], cwd = process.cwd()): Pro
         "--target",
         "--server-uuid",
         "--schedule",
+        "--projects",
       ].includes(flag) &&
       args[i + 1]?.startsWith("--") === false
     ) {
@@ -267,11 +301,17 @@ export async function runBackupCommand(args: string[], cwd = process.cwd()): Pro
       "deregister",
       "add-host",
       "remove-host",
+      "isolate",
+      "protect",
     ].includes(subcommand)
   )
     throw new Error(
-      "--dry-run applies to backup register, update-source, deregister, install, timer, alerts, restore, scripts, add-host or remove-host.",
+      "--dry-run applies to backup register, update-source, deregister, install, timer, alerts, restore, scripts, add-host, remove-host, isolate or protect.",
     );
+  if (switches.has("--revoke-shared") && subcommand !== "isolate")
+    throw new Error("--revoke-shared applies to backup isolate.");
+  if (switches.has("--setup") && subcommand !== "protect")
+    throw new Error("--setup applies to backup protect.");
   if (switches.has("--remove") && subcommand !== "update-source")
     throw new Error("--remove applies to backup update-source.");
   if (switches.has("--replace") && subcommand !== "register")
@@ -349,6 +389,21 @@ export async function runBackupCommand(args: string[], cwd = process.cwd()): Pro
       applied: !dryRun,
       leftOnHost: `The runner, its timer and the root-only credential files stay on ${target.target}. Stop its timer before removing the host: hatchkit backup timer --disable --host ${host}`,
     };
+  } else if (
+    subcommand === "isolate" &&
+    given === 0 &&
+    !!host !== switches.has("--revoke-shared")
+  ) {
+    result = host ? await isolateBackupHost(host, dryRun) : await revokeSharedCredential(dryRun);
+  } else if (subcommand === "protect" && given === (flags.has("--projects") ? 1 : 0)) {
+    if (switches.has("--setup") && (host || flags.has("--projects")))
+      throw new Error("--setup creates the protected bucket; it takes no --host or --projects.");
+    result = await protectBackups({
+      host,
+      setup: switches.has("--setup"),
+      dryRun,
+      projects: flags.get("--projects")?.split(","),
+    });
   } else if (subcommand === "install" && given === 0) {
     result = await installBackupHost(dryRun, host);
   } else if (
@@ -403,7 +458,7 @@ export async function runBackupCommand(args: string[], cwd = process.cwd()): Pro
         ? [backupHost(host)]
         : backupHosts();
     const rows = await Promise.all(hosts.map((on) => hostStatus(on, project)));
-    result = { provider: backupProvider(), hosts: rows };
+    result = { provider: backupProvider(), hosts: rows, isolation: backupIsolationFindings() };
     if (rows.some((row) => row.error)) process.exitCode = 1;
   } else if (subcommand === "sources" && given === (project ? 1 : 0)) {
     const report = await fetchSourceReport(project, host);

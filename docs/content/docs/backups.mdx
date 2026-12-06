@@ -100,6 +100,8 @@ A successful native import does not prove the application starts with that data.
 
 ## Plan a protected recovery copy
 
-A second recovery history should use credentials that a compromised backup host cannot use to delete it. Keep it separate from the active restic repository's prune lifecycle.
+Each backup host has its own bucket and a key pair that reaches only that bucket, so root on one host cannot read or delete another host's backups. `hatchkit backup install` sets that up for a new host; `hatchkit backup isolate --host <name> --dry-run` moves a host that still holds the key pair older hosts shared, and `hatchkit backup status` names such hosts.
+
+A host's own key can still delete in its own bucket, because restic prunes with it. `hatchkit backup protect` keeps a second history that no host key reaches: it copies each host's repositories into a separate bucket where a lock rule refuses overwrite and delete for 90 days. Run `hatchkit backup protect --setup --dry-run` once, then `hatchkit backup protect` weekly. The copy is separate from the active restic repository's prune lifecycle.
 
 Review destination access, retention, independent password custody, and an actual restore before relying on a protected copy. Uploading backups to a new destination is a separate operation.
