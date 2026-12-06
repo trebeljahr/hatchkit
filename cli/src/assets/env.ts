@@ -21,9 +21,9 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parse as parseDotenv } from "@dotenvx/dotenvx";
 import { readManifest } from "../scaffold/manifest.js";
 import { DEV_LOCAL_ENV_FILE } from "../utils/dev-env-secrets.js";
+import { readDotenv } from "../utils/dotenv-read.js";
 
 export type AssetsMode = "dev" | "prod";
 export type BucketKind = "assets" | "state";
@@ -69,10 +69,7 @@ export function loadProjectEnv(opts: LoadOpts): Record<string, string> {
   const localPath = join(serverDir, DEV_LOCAL_ENV_FILE);
   const hasLocal = opts.mode === "dev" && existsSync(localPath);
   if (!existsSync(envPath) && hasLocal) {
-    return parseDotenv(readFileSync(localPath, "utf-8"), { processEnv: {} }) as Record<
-      string,
-      string
-    >;
+    return readDotenv(readFileSync(localPath, "utf-8"), { label: localPath });
   }
   if (!existsSync(envPath)) {
     throw new Error(
@@ -94,9 +91,9 @@ export function loadProjectEnv(opts: LoadOpts): Record<string, string> {
     }
   }
 
-  const parsed = parseDotenv(src, { privateKey, processEnv: {} }) as Record<string, string>;
+  const parsed = readDotenv(src, { privateKey, label: envPath });
   if (hasLocal) {
-    Object.assign(parsed, parseDotenv(readFileSync(localPath, "utf-8"), { processEnv: {} }));
+    Object.assign(parsed, readDotenv(readFileSync(localPath, "utf-8"), { label: localPath }));
   }
   return parsed;
 }

@@ -81,6 +81,7 @@
   "test-sync-aliases.ts",
   "test-sync-project-app.ts",
   "test-env-push.ts",
+  "test-dotenv-read.ts",
   "test-force-domain-override.ts",
   "test-adopt-manifest.ts",
   "test-listmonk.ts",

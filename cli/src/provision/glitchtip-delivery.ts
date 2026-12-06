@@ -73,7 +73,6 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { parse as parseDotenv } from "@dotenvx/dotenvx";
 import chalk from "chalk";
 import { getCoolifyConfig, getGlitchtipConfig } from "../config.js";
 import { locateEnvKeysFile, parsePrivateKeyValue } from "../deploy/keys.js";
@@ -86,6 +85,7 @@ import {
 } from "../scaffold/manifest.js";
 import { detectRepoSlug } from "../secrets/push.js";
 import { CoolifyApi } from "../utils/coolify-api.js";
+import { readDotenv } from "../utils/dotenv-read.js";
 import { exec } from "../utils/exec.js";
 import { getSecret, SECRET_KEYS } from "../utils/secrets.js";
 import { type DeferralKind, resolveDeferredSteps } from "./deferrals.js";
@@ -424,7 +424,7 @@ export async function readGlitchtipDsnFromEnv(args: {
         );
         continue;
       }
-      const env = parseDotenv(text, { privateKey, processEnv: {} }) as Record<string, string>;
+      const env = readDotenv(text, { privateKey, label: file });
       const names = glitchtipUrl ? RESUME_DSN_NAMES[side] : RESUME_DSN_NAMES[side].slice(-1);
       const present = names.filter((name) => (env[name] ?? "").trim() !== "");
       if (present.some((name) => env[name].startsWith("encrypted:"))) {

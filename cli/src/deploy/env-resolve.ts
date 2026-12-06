@@ -34,6 +34,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { relative } from "node:path";
+import { EnvCommandSubstitutionError, privateKeyBeside, readDotenv } from "../utils/dotenv-read.js";
 import { locateClientEnvFile } from "../utils/env-files.js";
 import { locateEnvProductionFile } from "./keys.js";
 
@@ -94,19 +95,25 @@ export async function resolveClientProductionEnv(
 
 /** Read and decrypt one env file. */
 export async function resolveEnvFile(path: string, projectDir: string): Promise<ResolvedProdEnv> {
-  // Isolated sink: dotenvx writes decrypted values here rather than
-  // into process.env, so nothing this CLI spawns later inherits a
-  // production secret it has no business seeing.
-  const captured: Record<string, string> = {};
+  const text = readFileSync(path, "utf-8");
+  const label = relative(projectDir, path) || path;
+  const privateKey = privateKeyBeside(path);
+  // Isolated sink: decrypted values land in an object of our own rather
+  // than in process.env, so nothing this CLI spawns later inherits a
+  // production secret it has no business seeing. `readDotenv` refuses a
+  // file that would run a command (utils/dotenv-read.ts); that refusal
+  // is the one error that must reach the caller.
+  let captured: Record<string, string> = {};
   try {
-    const { config } = await import("@dotenvx/dotenvx");
-    (config as unknown as (o: unknown) => unknown)({
-      path,
-      processEnv: captured,
-      quiet: true,
-      override: true,
+    captured = readDotenv(text, {
+      privateKey,
+      label,
+      // Without a key every encrypted value would print its own error;
+      // callers report those through `undecrypted`.
+      ignore: privateKey ? undefined : ["MISSING_PRIVATE_KEY"],
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof EnvCommandSubstitutionError) throw err;
     // Decryption is best-effort; fall through to the raw parse below so
     // a plaintext (not yet encrypted) file still resolves.
   }
@@ -114,7 +121,7 @@ export async function resolveEnvFile(path: string, projectDir: string): Promise<
   // A file that predates encryption, or one dotenvx declined to touch,
   // still has usable plaintext values. Parse it directly and let
   // anything dotenvx already resolved win.
-  const parsed = parseDotenv(readFileSync(path, "utf-8"));
+  const parsed = parseDotenv(text);
   const merged: Record<string, string> = { ...parsed, ...captured };
 
   const values: Record<string, string> = {};

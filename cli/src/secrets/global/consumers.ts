@@ -34,7 +34,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
-import { parse as parseDotenv } from "@dotenvx/dotenvx";
 import { getCoolifyConfig } from "../../config.js";
 import { locateEnvKeysFile, parsePrivateKeyValue } from "../../deploy/keys.js";
 import {
@@ -45,6 +44,7 @@ import {
 } from "../../provision/write-env.js";
 import { readManifestWithMigrationInfo } from "../../scaffold/manifest.js";
 import { CoolifyApi } from "../../utils/coolify-api.js";
+import { readDotenv } from "../../utils/dotenv-read.js";
 import {
   DEV_ENV_FILE,
   DEV_LOCAL_ENV_FILE,
@@ -159,11 +159,7 @@ async function projectPrivateKey(project: LocalProject): Promise<string | undefi
 }
 
 function decryptFile(path: string, privateKey: string | undefined): Record<string, string> {
-  const parsed = parseDotenv(readFileSync(path, "utf-8"), {
-    privateKey,
-    processEnv: {},
-  }) as Record<string, string>;
-  return parsed;
+  return readDotenv(readFileSync(path, "utf-8"), { privateKey, label: path });
 }
 
 // ─── Planning ────────────────────────────────────────────────────────

@@ -30,8 +30,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { parse as dotenvxParse } from "@dotenvx/dotenvx";
 import { parseDotenv } from "../deploy/env-resolve.js";
+import { readDotenv } from "../utils/dotenv-read.js";
 import { dotenvxSet } from "../utils/dotenvx-safe.js";
 import { locateEnvFile } from "../utils/env-files.js";
 import { getSecret, SECRET_KEYS } from "../utils/secrets.js";
@@ -83,10 +83,7 @@ async function productionPrivateKey(
   for (const dir of [dirname(envPath), projectDir]) {
     const keysPath = join(dir, ".env.keys");
     if (!existsSync(keysPath)) continue;
-    const parsed = dotenvxParse(readFileSync(keysPath, "utf-8"), { processEnv: {} }) as Record<
-      string,
-      string
-    >;
+    const parsed = readDotenv(readFileSync(keysPath, "utf-8"), { label: keysPath });
     if (parsed.DOTENV_PRIVATE_KEY_PRODUCTION) return parsed.DOTENV_PRIVATE_KEY_PRODUCTION;
   }
   try {
@@ -136,7 +133,7 @@ export async function readSesFromEnv(
       parsed =
         anyEncrypted && !privateKey
           ? parseDotenv(text)
-          : (dotenvxParse(text, { privateKey, processEnv: {} }) as Record<string, string>);
+          : readDotenv(text, { privateKey, label: path });
     } catch {
       parsed = {};
     }
