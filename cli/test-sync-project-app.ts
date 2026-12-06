@@ -164,6 +164,9 @@ function projectDir(manifest: Record<string, unknown>): string {
 /** Only the routing pass: env, DNS, secrets, preflight and origins each
  *  have their own tests, and every one of them would need more fakes. */
 const ROUTING_ONLY: Omit<SyncOptions, "projectDir"> = {
+  // Fixture projects have no git origin and no ledger: the operator's
+  // one-time confirmation stands in (deploy/app-ownership.ts).
+  trustApps: true,
   env: false,
   dns: false,
   secrets: false,

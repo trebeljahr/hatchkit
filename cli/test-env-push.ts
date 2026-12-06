@@ -580,6 +580,9 @@ function inSyncApp(): FakeApp {
 /** Env, routing and deploy passes only: DNS, secrets, preflight and
  *  origins have their own tests. */
 const ENV_AND_DEPLOY: Omit<SyncOptions, "projectDir"> = {
+  // Fixture projects have no git origin and no ledger: the operator's
+  // one-time confirmation stands in (deploy/app-ownership.ts).
+  trustApps: true,
   dns: false,
   secrets: false,
   preflight: false,

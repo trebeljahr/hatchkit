@@ -1606,6 +1606,17 @@ export function deleteCloudflareDeployTokenRecord(worker: string): void {
   store.set("cloudflareDeployTokens", rest);
 }
 
+/** Coolify application uuid → the repository (or directory) the operator
+ *  confirmed it belongs to with `sync --trust-apps`. See
+ *  deploy/app-ownership.ts. */
+export function getTrustedCoolifyApps(): Record<string, string> {
+  return (store.get("trustedCoolifyApps") as Record<string, string> | undefined) ?? {};
+}
+
+export function trustCoolifyApp(uuid: string, binding: string): void {
+  store.set("trustedCoolifyApps", { ...getTrustedCoolifyApps(), [uuid]: binding });
+}
+
 // ---------------------------------------------------------------------------
 // Provider: S3
 // ---------------------------------------------------------------------------

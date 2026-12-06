@@ -28,6 +28,7 @@
  * default is to NOT include it.
  */
 
+import { assertManifestFields } from "./manifest-validate.js";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type CoolifyRuntime, DEFAULT_NEW_PROJECT_RUNTIME } from "../deploy/image-runtime.js";
@@ -921,6 +922,10 @@ export function readManifestWithMigrationInfo(projectDir: string): ReadManifestR
     obj.version = MANIFEST_VERSION;
     migrationNotes.push(`Migrated manifest schema v${fileVersion} → v${MANIFEST_VERSION}`);
   }
+
+  // Last, on the migrated shape: every command that reads the manifest
+  // gets values of a checked shape, whoever last edited the file.
+  assertManifestFields(obj, path);
 
   return {
     manifest: obj as unknown as ProjectManifest,

@@ -387,6 +387,9 @@ async function sync(
 }
 
 const ROUTING_ONLY: Omit<SyncOptions, "projectDir"> = {
+  // Fixture projects have no git origin and no ledger: the operator's
+  // one-time confirmation stands in (deploy/app-ownership.ts).
+  trustApps: true,
   env: false,
   dns: false,
   secrets: false,

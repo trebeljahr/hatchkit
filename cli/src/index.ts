@@ -6452,6 +6452,10 @@ function printHelp(topic?: HelpTopic): void {
                    can't answer for (a shallow clone, a remote only
                    Coolify can reach) — not for pushing past a finding.
     --yes, -y      Accept the TRUSTED_ORIGINS diff below without a prompt.
+    --trust-apps   Accept the Coolify apps .hatchkit.json names as this
+                   repository's, once. Sync stops before any write when
+                   neither Coolify's git_repository for the app nor
+                   hatchkit's own run ledger ties it to this repository.
     --no-native-origins
                    Skip the TRUSTED_ORIGINS pass (native-client and
                    alias-hostname origins).

@@ -100,7 +100,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import chalk from "chalk";
-import { getCoolifyConfig } from "../config.js";
+import { getCoolifyConfig, getTrustedCoolifyApps, trustCoolifyApp } from "../config.js";
 import {
   logManifestMigrationNotes,
   manifestHostnames,
@@ -137,7 +137,9 @@ import {
   renderDeployedRef,
   summarizeDeployedRef,
 } from "./deployed-ref.js";
+import { appOwnershipEvidence, foreignAppMessage, ownershipBinding } from "./app-ownership.js";
 import { type EnvChange, type EnvPushApp, pushProductionEnv } from "./env-push.js";
+import { RunLedger } from "../utils/run-ledger.js";
 import {
   type CoolifyDeployApp,
   deployAppsFromRouted,
@@ -197,6 +199,9 @@ export interface SyncOptions {
    *  another resource. Only correct when the conflicting resource is a
    *  stale app for this same project. */
   force?: boolean;
+  /** `--trust-apps`: accept the located Coolify apps as this
+   *  repository's and remember it (deploy/app-ownership.ts). */
+  trustApps?: boolean;
   /** Trigger a Coolify redeploy of every app sync changed.
    *
    *  Needed to actually finish a repair: Coolify regenerates a
@@ -641,6 +646,39 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
   // project app that stands in for them (see locateSyncApps).
   const routedApps = located.apps;
   const locations = located.locations;
+
+  // ── Ownership: the manifest named these apps, and the manifest is a
+  //    file in the repository. Before anything is created, patched or
+  //    pushed, each needs evidence from outside it (deploy/app-ownership.ts).
+  {
+    const repoSlug = await detectRepoSlug(opts.projectDir);
+    const ledgerSteps = RunLedger.load(manifest.name)?.steps ?? [];
+    const trusted = getTrustedCoolifyApps();
+    const foreign: Array<{ name: string; uuid: string; repository?: string }> = [];
+    for (const found of new Map([...locations.values()].map((l) => [l.uuid, l])).values()) {
+      const facts = { uuid: found.uuid, repoSlug, projectDir: opts.projectDir, ledgerSteps, trusted };
+      // The operator-side records first: they need no request.
+      if (appOwnershipEvidence({ ...facts, appRepository: undefined })) continue;
+      if (opts.trustApps && !opts.dryRun) {
+        trustCoolifyApp(found.uuid, ownershipBinding(repoSlug, opts.projectDir));
+        if (!opts.json) {
+          console.log(
+            chalk.dim(`  Trusting ${found.name} (${found.uuid}) for ${repoSlug ?? opts.projectDir}`),
+          );
+        }
+        continue;
+      }
+      if (opts.trustApps) continue; // dry run: plan as if trusted, record nothing
+      const app = await api.getApplication(found.uuid);
+      if (appOwnershipEvidence({ ...facts, appRepository: app.gitRepository })) continue;
+      foreign.push({ name: found.name, uuid: found.uuid, repository: app.gitRepository });
+    }
+    if (foreign.length > 0) {
+      const err = foreignAppMessage(foreign, repoSlug);
+      if (!opts.json) console.log(chalk.red(`\n  ${err}`));
+      return { ...emptyResult(opts), error: err };
+    }
+  }
   const missing = routedApps.filter((r) => !locations.has(r.appName));
   if (located.noCreate) {
     errors.push(located.noCreate);
@@ -2370,6 +2408,7 @@ export async function runSyncCli(args: string[]): Promise<void> {
   const nativeOrigins = !args.includes("--no-native-origins");
   const traefikDrain = !args.includes("--no-traefik-drain");
   const yes = args.includes("--yes") || args.includes("-y");
+  const trustApps = args.includes("--trust-apps");
   const dirArg = ((): string | undefined => {
     const i = args.findIndex((a) => a === "--dir");
     if (i >= 0 && args[i + 1]) return args[i + 1];
@@ -2391,6 +2430,7 @@ export async function runSyncCli(args: string[]): Promise<void> {
     nativeOrigins,
     traefikDrain,
     yes,
+    trustApps,
   });
   if (json) {
     console.log(JSON.stringify(result, null, 2));

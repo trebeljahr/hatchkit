@@ -634,9 +634,22 @@ export async function provisionS3ForProject(opts: ProvisionS3Opts): Promise<Prov
   if (!canReuseExisting && !reusingExternalCreds) {
     // Revoke a stale manifest token (status disabled/expired/404)
     // before minting its replacement so we don't pile up orphans.
+    // The id comes from .hatchkit.json, a file in the repository, and
+    // this call runs with a token that can delete any account token. So
+    // only a token that carries the name hatchkit gives this project's
+    // R2 token is revoked; any other id is left alone and reported.
     if (existingTokenId && existingAccountId) {
       try {
-        await cf.deleteAccountToken(existingAccountId, existingTokenId);
+        const stale = await cf.getAccountToken(existingAccountId, existingTokenId);
+        if (stale && stale.name === `hatchkit-${projectName}`) {
+          await cf.deleteAccountToken(existingAccountId, existingTokenId);
+        } else if (stale) {
+          console.log(
+            chalk.yellow(
+              `  · Token ${existingTokenId.slice(0, 8)}… in ${MANIFEST_FILENAME} is not this project's R2 token (its name is not hatchkit-${projectName}); left alone.`,
+            ),
+          );
+        }
       } catch {
         /* best-effort */
       }
