@@ -787,7 +787,8 @@ export async function runCloudflareHttps(
  * `hatchkit cloudflare redirect add <host> <https-origin> [--status 301|308]`
  * / `remove <host>`: a host that only redirects to a project's new domain,
  * served by the zone instead of a Coolify app (path and query kept,
- * `/.well-known/` left to the origin). One hatchkit rule per host.
+ * `/.well-known/` left to the origin). A target with a path sends every
+ * request to that one page instead. One hatchkit rule per host.
  */
 export async function runCloudflareRedirect(
   action: "add" | "remove",
@@ -804,11 +805,14 @@ export async function runCloudflareRedirect(
   const zone = await api.resolveZoneForName(host);
   if (!zone) throw new Error(`No zone in this account manages ${host}.`);
   if (action === "add") {
-    if (!target) throw new Error("Usage: hatchkit cloudflare redirect add <host> <https-origin>");
+    if (!target)
+      throw new Error("Usage: hatchkit cloudflare redirect add <host> <https-origin|https-page>");
     const rule = renderHostRedirectRule(host, target, opts.status);
     console.log(chalk.dim(`  ${zone.name}: ${rule.expression}`));
     console.log(
-      chalk.dim(`    → ${opts.status} ${rule.action_parameters.from_value.target_url.expression}`),
+      chalk.dim(
+        `    → ${opts.status} ${rule.action_parameters.from_value.target_url.expression ?? `${rule.action_parameters.from_value.target_url.value} (every path, query dropped)`}`,
+      ),
     );
     if (opts.dryRun) {
       console.log(chalk.dim("\n  --dry-run: nothing written."));

@@ -257,6 +257,6 @@ hatchkit cloudflare redirect remove old.example.com --dry-run
 
 `https` maintains Hatchkit's host-specific HTTP-to-HTTPS rule for each zone. It excludes `/.well-known/` and does not change the zone-wide Always Use HTTPS setting. Each write is read back to detect a lost concurrent edit.
 
-`redirect` sends a retired hostname to another HTTPS origin while retaining path and query. Status can be `301` or `308`. Removing `--dry-run` changes live zone rules. Verify the destination before applying a permanent redirect.
+`redirect` sends a retired hostname to another HTTPS origin while retaining path and query. A target with a path, such as `https://new.example.com/section`, sends every request to that one page; path and query are dropped. Status can be `301` or `308`. Removing `--dry-run` changes live zone rules. Verify the destination before applying a permanent redirect.
 
 For a Coolify client migration that must preserve API routes, use [migrate-client](./migrations#move-the-client-to-cloudflare) and its cutover checks.

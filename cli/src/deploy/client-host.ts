@@ -151,6 +151,10 @@ export function findHttpsRule(ruleset: CfRuleset | null): CfRedirectRule | undef
  *
  * `/.well-known/` stays on the origin so a certificate Traefik still holds
  * for the host keeps renewing until its app is retired.
+ *
+ * A target with a path (`https://new.example/section`) is one page: a
+ * retired site whose paths have no counterpart. Every request goes to
+ * exactly that URL, path and query dropped.
  */
 export function renderHostRedirectRule(
   host: string,
@@ -160,21 +164,28 @@ export function renderHostRedirectRule(
   const h = host.toLowerCase();
   if (!/^[a-z0-9.-]+$/.test(h)) throw new Error(`Not a hostname: ${host}`);
   const target = new URL(targetOrigin);
-  if (target.protocol !== "https:" || target.pathname !== "/" || target.search || target.hash) {
-    throw new Error(`Redirect target must be a bare https origin, got ${targetOrigin}`);
+  if (target.protocol !== "https:" || target.search || target.hash) {
+    throw new Error(
+      `Redirect target must be an https origin or page without query or fragment, got ${targetOrigin}`,
+    );
   }
   if (target.hostname === h) throw new Error(`${host} cannot redirect to itself`);
+  // The expression below is a string literal in Cloudflare's rules language.
+  if (/["\\]/.test(target.href)) throw new Error(`Not a usable redirect target: ${targetOrigin}`);
+  const page = target.pathname === "/" ? null : target.href;
   return {
     ref: hostRedirectRef(h),
-    description: `hatchkit: redirect ${h} to ${target.origin}`,
+    description: `hatchkit: redirect ${h} to ${page ?? target.origin}`,
     expression: `(http.host eq "${h}" and not starts_with(http.request.uri.path, "/.well-known/"))`,
     action: "redirect",
     enabled: true,
     action_parameters: {
       from_value: {
         status_code: status,
-        target_url: { expression: `concat("${target.origin}", http.request.uri.path)` },
-        preserve_query_string: true,
+        target_url: page
+          ? { value: page }
+          : { expression: `concat("${target.origin}", http.request.uri.path)` },
+        preserve_query_string: !page,
       },
     },
   };

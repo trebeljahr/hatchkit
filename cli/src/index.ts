@@ -521,7 +521,7 @@ async function main(): Promise<void> {
           ![301, 302, 307, 308].includes(status)
         ) {
           throw new Error(
-            "Usage: hatchkit cloudflare redirect add <host> <https-origin> [--status 301|308] [--dry-run] | remove <host> [--dry-run]",
+            "Usage: hatchkit cloudflare redirect add <host> <https-origin|https-page> [--status 301|308] [--dry-run] | remove <host> [--dry-run]",
           );
         }
         const { runCloudflareRedirect } = await import("./deploy/cloudflare.js");
@@ -5321,11 +5321,12 @@ function printHelp(topic?: HelpTopic): void {
     cd <project-dir> && hatchkit cloudflare token [--worker <name>] [--also-worker <name>…] [--create-worker] [--rotate] [--dry-run]
     cd <project-dir> && hatchkit cloudflare routes [--remove] [--dry-run]
     hatchkit cloudflare https add|remove <host…> [--dry-run]
-    hatchkit cloudflare redirect add <host> <https-origin> [--status 301|308] [--dry-run]
+    hatchkit cloudflare redirect add <host> <https-origin|https-page> [--status 301|308] [--dry-run]
     hatchkit cloudflare redirect remove <host> [--dry-run]
 
   ${chalk.bold("redirect")} sends a host that only redirects (a project that moved domains) to another
-  origin from the zone, path and query kept, so its Coolify app can retire.
+  origin from the zone, path and query kept, so its Coolify app can retire. A target
+  with a path (https://new.example/section) sends every request to that one page.
 
   ${chalk.bold("routes")} makes the Workers routes a routed Worker site's .hatchkit.json names
   (clientWorkers), specific routes before <host>/*, after a preflight per Worker

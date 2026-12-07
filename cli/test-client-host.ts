@@ -488,13 +488,20 @@ await test("host redirect: path and query kept, /.well-known/ on the origin, ups
     'concat("https://play.mesozoic.example", http.request.uri.path)',
   );
   assert.equal(rule.action_parameters.from_value.preserve_query_string, true);
+  const page = renderHostRedirectRule("a.example.com", "https://b.example/path", 301);
+  assert.deepEqual(page.action_parameters.from_value.target_url, {
+    value: "https://b.example/path",
+  });
+  assert.equal(page.action_parameters.from_value.preserve_query_string, false);
+  assert.equal(page.expression, rule.expression.replace("protocol.example.com", "a.example.com"));
+  assert.equal(page.description, "hatchkit: redirect a.example.com to https://b.example/path");
   assert.throws(
-    () => renderHostRedirectRule("a.example.com", "https://b.example/path", 301),
-    /bare https origin/,
+    () => renderHostRedirectRule("a.example.com", "https://b.example/path?x=1", 301),
+    /without query or fragment/,
   );
   assert.throws(
     () => renderHostRedirectRule("a.example.com", "http://b.example", 301),
-    /bare https origin/,
+    /https origin or page/,
   );
   assert.throws(
     () => renderHostRedirectRule("a.example.com", "https://a.example.com", 301),
