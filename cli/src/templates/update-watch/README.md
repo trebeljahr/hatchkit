@@ -397,7 +397,11 @@ a wrong part is refused with "No query results"). An entry with
 upstream release with package upgrades on top). Nothing patches it
 automatically; once the container runs the rebuilt image, the entry lets
 Coolify's copy follow the image line and, with it, the service's
-`io.hatchkit.security.original-image` compose label. A standalone database
+`io.hatchkit.security.original-image` compose label. Several containers of one
+service may run that image (web, worker, a one-shot migrate): every image line
+must move from the same old image to the same new one. Give each running
+container its own entry; an entry whose container runs another container's
+image names it with `"localImage": "<that container>"`. A standalone database
 (`standalonePostgres`, `standaloneRedis`, `standaloneMongo`: lists of UUIDs)
 has no stored compose: Coolify writes it from the model's `image` field at
 start, so that field follows the running image. In the proxy compose both the

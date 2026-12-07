@@ -411,6 +411,7 @@ class Sync(unittest.TestCase):
         # the only extra line it admits is the provenance label.
         self.assertIn("hk_swap($db, $host, $s['prefix'], !empty($s['labels']))", sp.SYNC_PHP)
         self.assertEqual(sp.SYNC_PHP.count('io\\.hatchkit\\.security\\.original-image='), 1)
+        self.assertIn("if ($labels) return hk_swap_local($db, $host, $prefix);", sp.SYNC_PHP)
 
     def test_the_service_update_closure_captures_every_variable_it_reads(self):
         # PHP closures see only what `use` names; a missing one fails at apply
@@ -1049,6 +1050,8 @@ class SyncNewKinds(unittest.TestCase):
         with self.assertRaises(sp.PatchError):
             sp.sync_line({'kind': 'local', 'container': 'x:y/..'})
         self.assertEqual(sp.sync_line({'kind': 'postgres'}), (sp.SYNC_PREFIXES['postgres'], sp.SYNC_PATTERNS['postgres']))
+        self.assertEqual(sp.sync_line({'kind': 'local', 'container': 'worker-abc', 'localImage': 'web-abc'})[0],
+                         'localhost/hatchkit-security/web-abc:', 'a worker on the web image')
         loose = lambda kind, ref: bool(re.match(sp.SYNC_LOOSE[kind].strip('/'), ref))
         self.assertTrue(loose('mongo', 'mongo@' + DIGEST) and loose('mongo', 'mongo:9') and loose('redis', 'redis:7.2'))
         self.assertFalse(loose('redis', 'bitnami/redis:7.2'))
