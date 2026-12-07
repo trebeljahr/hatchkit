@@ -71,7 +71,7 @@ try {
     args: [${JSON.stringify(join(install, "node_modules/@hatchkit/mcp/dist/index.js"))}],
     env: { ...process.env, HATCHKIT_BIN: ${JSON.stringify(binary)} } }));
   const listing = await client.listTools();
-  assert.deepEqual(listing.tools.map((t) => t.name).sort(), ["hatchkit_doctor", "hatchkit_explain", "hatchkit_keys_show", "hatchkit_status"]);
+  assert.deepEqual(listing.tools.map((t) => t.name).sort(), ["hatchkit_doctor", "hatchkit_explain", "hatchkit_keys_check", "hatchkit_status"]);
   const status = await client.callTool({ name: "hatchkit_status", arguments: {} });
   assert.notEqual(status.isError, true);
   assert.ok(Array.isArray(JSON.parse(status.content[0].text).providers));
