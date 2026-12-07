@@ -1897,11 +1897,16 @@ foreach ($args['services'] as $s) {
     $db = (string) $service->docker_compose;
     if ($host === false || $host === '') { $r['status'] = 'refused'; $r['reason'] = 'cannot read the host file'; }
     elseif (rtrim($db) === rtrim($host) && $application->image === $running) { $r['status'] = 'in-sync'; $r['image'] = $running; }
-    elseif (!empty($s['labels']) && rtrim($db) === rtrim($host) && preg_match($s['pattern'], $running) && preg_match($s['pattern'], (string) $application->image)
+    elseif (!empty($s['labels']) && rtrim($db) === rtrim($host) && preg_match($s['pattern'], $running)
         && substr_count($db, "image: '" . $running . "'") >= 1) {
-      // Another container of the same rebuilt image: the compose already followed, only this app's image field is behind.
-      $r += ['from' => $application->image, 'to' => $running, 'status' => $apply ? 'updated' : 'would-update'];
-      if ($apply) { Illuminate\Support\Facades\DB::table($isDb ? 'service_databases' : 'service_applications')->where('id', $application->id)->update(['image' => $running]); }
+      // The compose already names the running rebuild (another container of the same image
+      // moved it). Coolify's per-app image field follows only where it already names a local
+      // rebuild; a field that still names the upstream image was never moved and is left alone.
+      if (!preg_match($s['pattern'], (string) $application->image)) { $r['status'] = 'in-sync'; $r['image'] = $running; }
+      else {
+        $r += ['from' => $application->image, 'to' => $running, 'status' => $apply ? 'updated' : 'would-update'];
+        if ($apply) { Illuminate\Support\Facades\DB::table($isDb ? 'service_databases' : 'service_applications')->where('id', $application->id)->update(['image' => $running]); }
+      }
     }
     else {
       [$swap, $why] = rtrim($db) === rtrim($host) ? [null, 'Coolify app image differs from the running image'] : hk_swap($db, $host, $s['prefix'], !empty($s['labels']));
@@ -1914,7 +1919,7 @@ foreach ($args['services'] as $s) {
       if (!$swap) { $r['status'] = 'refused'; $r['reason'] = $why; }
       elseif ($running !== $swap[2]) { $r['status'] = 'refused'; $r['reason'] = 'the container does not run the host file image'; }
       elseif (!preg_match($s['pattern'], $swap[2])) { $r['status'] = 'refused'; $r['reason'] = 'unexpected image ' . $swap[2]; }
-      elseif ((empty($s['labels']) ? substr_count($raw, $swap[1]) !== 1 : substr_count($raw, $swap[1]) < 1) || $application->image !== $swap[1]) { $r['status'] = 'refused'; $r['reason'] = 'Coolify raw compose or app image does not name ' . $swap[1]; }
+      elseif (empty($s['labels']) ? (substr_count($raw, $swap[1]) !== 1 || $application->image !== $swap[1]) : substr_count($raw, $swap[1]) < 1) { $r['status'] = 'refused'; $r['reason'] = 'Coolify raw compose or app image does not name ' . $swap[1]; }
       else {
         $newRaw = str_replace($swap[1], $swap[2], $rawLabels);
         Symfony\Component\Yaml\Yaml::parse($newRaw); Symfony\Component\Yaml\Yaml::parse($swap[0]);
@@ -1922,7 +1927,7 @@ foreach ($args['services'] as $s) {
         if ($apply) {
           Illuminate\Support\Facades\DB::transaction(function () use ($service, $application, $newRaw, $swap, $isDb) {
             Illuminate\Support\Facades\DB::table('services')->where('id', $service->id)->update(['docker_compose_raw' => $newRaw, 'docker_compose' => $swap[0]]);
-            Illuminate\Support\Facades\DB::table($isDb ? 'service_databases' : 'service_applications')->where('id', $application->id)->update(['image' => $swap[2]]);
+            if ($application->image === $swap[1]) { Illuminate\Support\Facades\DB::table($isDb ? 'service_databases' : 'service_applications')->where('id', $application->id)->update(['image' => $swap[2]]); }
           });
         }
       }
