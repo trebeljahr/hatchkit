@@ -173,25 +173,55 @@ def urgent_item(key, rows, host):
     return {'what': what, 'flags': flags(rows), 'deadline': deadline(rows), 'command': updates_command(host)}
 
 
+# How a reported package fix reaches a workload (update-watch.py's `containerFixPaths`).
+# The first two need a person; the last two arrive by themselves and only wait.
+FIX_PATH_ORDER = ('host-rebuild', 'app-pipeline', None, 'automatic', 'upstream')
+FIX_PATH_STEP = {
+    'host-rebuild': 'Its image was built on this host: rebuild it here.',
+    'app-pipeline': 'Its own repository ships the fix: push, or run its base-refresh workflow.',
+    'automatic': 'Service patches applies them when the upstream image is rebuilt.',
+    'upstream': 'They arrive with the vendor\'s next image.',
+}
+
+
+def workload_paths(finding):
+    """(workload, fix path) per container of a row; None where the ledger predates fix paths."""
+    names = workloads(finding)
+    shown = finding.get('containerDisplayNames') or finding.get('containers') or []
+    paths = finding.get('containerFixPaths') or []
+    known = {name: path for name, path in zip(shown, paths) if path in FIX_PATH_STEP}
+    return [(name, known.get(name)) for name in names]
+
+
 def workload_items(raw, host):
-    """One line per workload: a rebuild is what clears a workload's matches."""
-    by_workload = {}
+    """One line per workload: a rebuild is what clears a workload's matches.
+
+    Fixes someone has to act on come first, under Needs you: images built on the host,
+    then the operator's own applications. Fixes that arrive by themselves (a service
+    patch target, a vendor image) wait with the advisories that have no fix."""
+    by_workload, path_of = {}, {}
     for row in raw:
-        for name in workloads(row):
+        for name, path in workload_paths(row):
             by_workload.setdefault(name, []).append(row)
+            path_of.setdefault(name, path)
     needs, waiting = [], []
-    for name, rows in sorted(by_workload.items()):
+    ranked = sorted(by_workload.items(), key=lambda item: (FIX_PATH_ORDER.index(path_of[item[0]]), item[0]))
+    for name, rows in ranked:
         fixes = {(r.get('name'), r.get('version')): r for r in rows if r.get('fixed')}
         unfixed = {advisory_id(r) for r in rows if not r.get('fixed')}
         fixable = [r for r in rows if r.get('fixed')]
+        path = path_of[name]
         if fixable:
             advisories = {advisory_id(r) for r in fixable}
             shown = sorted(fixes)[:3]
             detail = ', '.join((p or 'package') + ' ' + (v or '') + ' to ' + fixes[(p, v)]['fixed'] for p, v in shown)
             if len(fixes) > len(shown):
                 detail += ' and %d more' % (len(fixes) - len(shown))
-            needs.append({'what': '%s: %d package fixes reported for %d advisories.' % (name, len(fixes), len(advisories)),
-                          'detail': detail, 'deadline': deadline(fixable), 'command': updates_command(host)})
+            what = '%s: %d package fixes reported for %d advisories.' % (name, len(fixes), len(advisories))
+            if path:
+                what += ' ' + FIX_PATH_STEP[path]
+            (waiting if path in ('automatic', 'upstream') else needs).append(
+                {'what': what, 'detail': detail, 'deadline': deadline(fixable), 'command': updates_command(host)})
         if unfixed:
             late = [r for r in rows if not r.get('fixed')]
             waiting.append({'what': '%s: %d advisories have no reported fix.' % (name, len(unfixed)),

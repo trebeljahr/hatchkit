@@ -8,6 +8,14 @@ returns. Everything else reaches the owner through the host's daily digest
 own mail. This changes when mail is sent, not what is recorded: deadlines never reset,
 and skipped checks appear under Not checked and bypass the weekly review gate.
 
+The watcher records, per running container, how a reported package fix reaches
+it (`containerFixPaths`): `automatic` (a service-patches target), `host-rebuild`
+(an image built on the host, `localhost/...`), `app-pipeline` (a Coolify
+application, shipped by its own repository) or `upstream` (the vendor's next
+image). The weekly review lists only the middle two under Needs you, host
+rebuilds first; fixes that arrive by themselves wait with the advisories that
+have no fix. Every row and deadline stays in the ledger either way.
+
 # Reviewed image applicability
 
 Runtime trust checks probe actual `php -v` and `php-fpm -v`, separately from

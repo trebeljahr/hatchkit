@@ -742,6 +742,30 @@ class Check(unittest.TestCase):
             self.assertEqual(dt.datetime.fromisoformat(found['firstSeenAt']),NOW-dt.timedelta(hours=80))
             self.assertLessEqual(dt.datetime.fromisoformat(found['dueAt']),dt.datetime.fromisoformat(older['dueAt']))
 
+    def test_fix_paths_say_who_ships_a_package_fix(self):
+        calls=[]
+        rows=['"/coolify-proxy"\t"traefik:v3.7.20@sha256:aa"\tnull',
+              '"/plausible-u1"\t"localhost/hatchkit-security/plausible-u1:20261205"\t"service"',
+              '"/hatchkit-docker-discovery"\t"localhost/hatchkit-security/docker-discovery:20261206"\tnull',
+              '"/app-u2-20261207T000000"\t"ghcr.io/example/app-server:live"\t"application"',
+              '"/coolify"\t"docker.io/coollabsio/coolify:4.7.10"\tnull']
+        def docker(argv):
+            calls.append(argv)
+            return 'id' if argv==['ps','-q'] else '\n'.join(rows)
+        got=uw.workload_fix_paths(docker,targets={'coolify-proxy','hatchkit-docker-discovery'})
+        self.assertEqual(got,{'coolify-proxy':'automatic','hatchkit-docker-discovery':'automatic',
+                              'plausible-u1':'host-rebuild','app-u2-20261207T000000':'app-pipeline','coolify':'upstream'})
+        self.assertEqual(set(got.values())-set(uw.FIX_PATHS),set())
+        self.assertNotIn('Env',calls[1][2]);self.assertNotIn('Cmd',calls[1][2])
+        def broken(argv):
+            raise uw.WatchError('docker is down')
+        self.assertEqual(uw.workload_fix_paths(broken,targets=set()),{},'no docker: the digest keeps its old wording')
+        with tempfile.TemporaryDirectory() as folder:
+            config=Path(folder,'service-patches.json')
+            self.assertEqual(uw.patch_target_containers(config),set())
+            config.write_text(json.dumps({'targets':[{'name':'traefik','container':'coolify-proxy'},{'name':'x'}]}))
+            self.assertEqual(uw.patch_target_containers(config),{'coolify-proxy'})
+
     def test_name_lookup_reads_only_a_display_label(self):
         calls=[]
         def docker(argv):

@@ -63,6 +63,27 @@ class DigestCase(unittest.TestCase):
 
 
 class WhenItSends(DigestCase):
+    def test_only_fixes_someone_must_ship_are_listed_under_needs_you(self):
+        def row(name, path, n, **extra):
+            return package(n, containers=['id-' + name], containerDisplayNames=[name], containerFixPaths=[path], **extra)
+        self.write_watch([row('zz-app', 'app-pipeline', 1), row('listmonk', 'host-rebuild', 2),
+                          row('coolify-proxy', 'automatic', 3), row('coolify', 'upstream', 4),
+                          row('listmonk', 'host-rebuild', 5, fixed=None),
+                          package(6, containers=['id-old'], containerDisplayNames=['aa-old-ledger'])])
+        state = digest.collect(self.work, HOST, NOW, [], self.units)
+        needs = [item['what'] for item in state['rawNeeds']]
+        waiting = [item['what'] for item in state['rawWaiting']]
+        self.assertEqual([w.split(':')[0] for w in needs], ['listmonk', 'zz-app', 'aa-old-ledger'],
+                         'host rebuilds, then own applications, then rows without a fix path')
+        self.assertIn('rebuild it here', needs[0])
+        self.assertIn('Its own repository ships the fix', needs[1])
+        self.assertTrue(needs[2].endswith('for 1 advisories.'), 'a ledger without fix paths keeps the old sentence')
+        self.assertEqual(sorted(w.split(':')[0] for w in waiting), ['coolify', 'coolify-proxy', 'listmonk'])
+        self.assertTrue(any('Service patches applies them' in w for w in waiting))
+        self.assertTrue(any('vendor\'s next image' in w for w in waiting))
+        self.assertTrue(all(item.get('deadline') for item in state['rawWaiting']), 'a waiting fix keeps its deadline')
+        self.assertEqual(state['rawCount'], 6, 'nothing leaves the ledger')
+
     def test_healthy_days_send_nothing_and_unconfigured_hosts_do_nothing(self):
         self.run_digest()
         self.run_digest(NOW + DAY)

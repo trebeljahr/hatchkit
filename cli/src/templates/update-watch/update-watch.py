@@ -1276,8 +1276,11 @@ def image_package_findings(now, path=None):
         findings = report.get('findings', [])
         if live_names:
             names = workload_display_names()
+            paths = workload_fix_paths()
             for finding in findings:
                 finding['containerDisplayNames'] = [names.get(name, name) for name in finding.get('containers', [])]
+                if paths:
+                    finding['containerFixPaths'] = [paths.get(name, 'upstream') for name in finding.get('containers', [])]
         checked = dt.datetime.fromisoformat(report['checkedAt'])
         if now - checked > dt.timedelta(hours=36) or checked > now + dt.timedelta(minutes=5):
             return findings, ['Final image vulnerability scan is stale; previous ledger retained, current coverage incomplete']
@@ -1676,6 +1679,51 @@ def workload_display_names(docker=run_docker):
             if isinstance(label, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._()/:-]{0,99}', label):
                 names[name] = label
         return names
+    except (WatchError, OSError, ValueError, TypeError):
+        return {}
+
+
+SERVICE_PATCHES = '/etc/hatchkit-security/service-patches.json'
+FIX_PATHS = ('automatic', 'host-rebuild', 'app-pipeline', 'upstream')
+
+
+def patch_target_containers(path=SERVICE_PATCHES):
+    """Container names service-patches.py patches by itself. No config, no targets."""
+    try:
+        targets = json.loads(Path(path).read_text()).get('targets') or []
+        return {t['container'] for t in targets if isinstance(t, dict) and isinstance(t.get('container'), str)}
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def workload_fix_paths(docker=run_docker, targets=None):
+    """How a package fix reaches each running container, so the digest can say who acts.
+
+    automatic: a service-patches target (it takes the next upstream image itself).
+    host-rebuild: an image built on this host (`localhost/...`); someone rebuilds it here.
+    app-pipeline: a Coolify application; its own repository's build ships the fix.
+    upstream: anything else; the vendor's next image carries it.
+    Reads the container name, image name and one label, never environment or commands."""
+    targets = patch_target_containers() if targets is None else targets
+    try:
+        ids = docker(['ps', '-q']).split()
+        if not ids:
+            return {}
+        text = docker(['inspect', '--format',
+                       '{{json .Name}}\t{{json .Config.Image}}\t{{json (index .Config.Labels "coolify.type")}}', *ids])
+        paths = {}
+        for line in text.splitlines():
+            raw, ref, kind = map(json.loads, line.split('\t'))
+            name = raw.lstrip('/')
+            if name in targets:
+                paths[name] = 'automatic'
+            elif isinstance(ref, str) and ref.startswith('localhost/'):
+                paths[name] = 'host-rebuild'
+            elif kind == 'application':
+                paths[name] = 'app-pipeline'
+            else:
+                paths[name] = 'upstream'
+        return paths
     except (WatchError, OSError, ValueError, TypeError):
         return {}
 
